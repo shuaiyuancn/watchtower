@@ -111,7 +111,7 @@ export const MAC_DAEMON_PLIST = `<?xml version="1.0" encoding="UTF-8"?>
 // The helper, minus its first two lines (the shebang and CHILD_UID='<uid>'),
 // which the installer writes. Runs as root. Each run it (1) makes sure the
 // client agent is enabled, loaded into the child's GUI session and running,
-// when that session exists, and (2) at most every 6 hours compares the
+// when that session exists, and (2) at most every 30 minutes compares the
 // installed binary with the published checksum and swaps in a verified new
 // binary by rename. Any failure keeps the current binary running.
 export const MAC_HELPER_BODY = `# Watchtower helper. launchd runs it as root at load and every 60 seconds.
@@ -124,7 +124,7 @@ AGENT_LABEL='${MAC_AGENT_LABEL}'
 AGENT_PLIST="$INSTALL_DIR/${MAC_AGENT_LABEL}.plist"
 STAMP_PATH="$INSTALL_DIR/.last-update-check"
 DOWNLOAD_URL='${MAC_DOWNLOAD_URL}'
-UPDATE_INTERVAL_SECS=21600
+UPDATE_INTERVAL_SECS=1800
 RETRY_AFTER_FAILURE_SECS=1800
 
 log() {
@@ -151,7 +151,7 @@ ensure_agent() {
     fi
 }
 
-# Schedule the next update check soon instead of in 6 hours.
+# Schedule the next update check RETRY_AFTER_FAILURE_SECS from now.
 retry_update_soon() {
     echo $(( $1 - UPDATE_INTERVAL_SECS + RETRY_AFTER_FAILURE_SECS )) > "$STAMP_PATH"
 }

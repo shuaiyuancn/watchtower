@@ -167,7 +167,7 @@ describe('WebSocketHub', () => {
       expect(latest.mock.calls).toEqual([['macos'], ['windows']]);
       const [mac, pc] = connectedNotices().map(([text]) => text);
       expect(mac).toContain('kid-mac');
-      expect(mac).toContain('within ~6h');
+      expect(mac).toContain('within ~30m');
       expect(pc).toContain('kid-pc');
       expect(pc).toContain('within ~30m');
       vi.mocked(compareToLatest).mockReturnValue(null);

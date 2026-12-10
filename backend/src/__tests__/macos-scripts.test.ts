@@ -212,8 +212,8 @@ describe('generated helper and plists', () => {
     expect(MAC_HELPER_BODY).toContain('launchctl enable "gui/$CHILD_UID/$AGENT_LABEL"');
     expect(MAC_HELPER_BODY).toContain('launchctl bootstrap "gui/$CHILD_UID" "$AGENT_PLIST"');
     expect(MAC_HELPER_BODY).toContain('launchctl kickstart "gui/$CHILD_UID/$AGENT_LABEL"');
-    // Updates: at most every 6 hours, temp file in the install dir, hash verified, mv -f, restart.
-    expect(MAC_HELPER_BODY).toContain('UPDATE_INTERVAL_SECS=21600');
+    // Updates: at most every 30 minutes, temp file in the install dir, hash verified, mv -f, restart.
+    expect(MAC_HELPER_BODY).toContain('UPDATE_INTERVAL_SECS=1800');
     expect(MAC_HELPER_BODY).toContain('mktemp "$INSTALL_DIR/.watchtower-new.XXXXXX"');
     expect(MAC_HELPER_BODY).toContain('mv -f "$new_file" "$BINARY_PATH"');
     expect(MAC_HELPER_BODY).toContain('launchctl kickstart -k "gui/$CHILD_UID/$AGENT_LABEL"');
