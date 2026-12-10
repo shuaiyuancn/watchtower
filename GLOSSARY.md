@@ -4,9 +4,21 @@ Watchtower lets a parent limit and observe a child's screen time on the child's 
 
 ## Language
 
+**Child**:
+A person whose screen time Watchtower limits. A child holds one policy and one usage record that all of the child's devices share.
+_Avoid_: User, account, profile
+
 **Device**:
-One computer a child uses, with its own policy and usage record.
+One computer a child uses. A device belongs to at most one child; a device that belongs to none has its own policy and usage record.
 _Avoid_: PC, machine, computer
+
+**Parent**:
+The person who sets children's policies and watches their devices from the dashboard.
+_Avoid_: Admin, owner, user
+
+**Overlapping use**:
+Time a child spends on two or more devices at once. It counts once toward the child's limits.
+_Avoid_: Concurrent time, double counting
 
 **Client**:
 The Watchtower program installed on a device, which reports activity and carries out the server's decisions.
