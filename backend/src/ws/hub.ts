@@ -306,8 +306,8 @@ export class WebSocketHub {
     const child = this.store.getChildForDevice(deviceId);
     const ownerTag = child ? ` (${escapeSlackText(child.name)})` : '';
     const versionLabel = clientVersion ? `v${clientVersion}` : 'unknown version';
-    // Windows clients check every 30 minutes; the macOS helper every 6 hours.
-    const updateWindow = platform === 'macos' ? '~6h' : '~30m';
+    // Windows clients and the macOS helper both check every 30 minutes.
+    const updateWindow = '~30m';
     const hint =
       isLatest === true
         ? '✅ up to date'

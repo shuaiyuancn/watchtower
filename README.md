@@ -239,7 +239,7 @@ The lock fallback (`pmset displaysleepnow`) only locks the Mac when the child's 
 
 ### Updates
 
-The client does not update itself on macOS. Every 6 hours the helper compares the installed binary with the `watchtower-macos-arm64.sha256` published with the latest release. When they differ it downloads the new binary next to the old one, checks its hash, renames it over the old file and restarts the client. A failed download or a hash mismatch leaves the old client running, and the helper tries again 30 minutes later.
+The client does not update itself on macOS. Every 30 minutes the helper compares the installed binary with the `watchtower-macos-arm64.sha256` published with the latest release. When they differ it downloads the new binary next to the old one, checks its hash, renames it over the old file and restarts the client. A failed download or a hash mismatch leaves the old client running, and the helper tries again on its next 30-minute check.
 
 ### Uninstall (password-protected)
 
