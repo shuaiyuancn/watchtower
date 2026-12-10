@@ -1,16 +1,17 @@
 import { WebSocket } from 'ws';
 import { z } from 'zod';
 import { WatchtowerStore } from '../ledger/store.js';
-import { notifySlack } from '../notify/slack.js';
+import { escapeSlackText, notifySlack } from '../notify/slack.js';
 import { getLatestBinaryHash, compareToLatest } from '../release/latest.js';
 import {
+  Child,
   ClientHeartbeatPayload,
+  DeviceRecord,
+  EnforcementDecision,
   ServerCommand,
-  TelemetryEvent,
-  DevicePolicy,
   Platform
 } from '../types.js';
-import { parsePlatform, policyPlatform } from '../ledger/rules.js';
+import { parsePlatform } from '../ledger/rules.js';
 
 // Bound every field a client can send so a malicious or buggy client cannot
 // exhaust storage or memory (M2).
@@ -63,19 +64,22 @@ const TelemetrySchema = z.object({
 const MAX_MSGS_PER_WINDOW = 60;
 const RATE_WINDOW_MS = 10_000;
 
-interface EnforcementState {
+interface DeviceEnforcementState {
   warn: boolean;
   kill: boolean;
-  logoff: boolean;
+  manualLock: boolean;
 }
 
 export class WebSocketHub {
   private store: WatchtowerStore;
   private clientSockets: Map<string, WebSocket> = new Map(); // deviceId -> socket
   private dashboardSockets: Set<WebSocket> = new Set(); // connected web dashboards
-  // Last enforcement state per device, so we log only on the rising edge
-  // (limit newly reached) instead of every 3s heartbeat.
-  private enfState: Map<string, EnforcementState> = new Map();
+  // Child-wide lock dedup (global limit, bedtime, child emergency lock) so
+  // alerts and sibling LOCK_NOW commands go out once per child on the rising edge.
+  private childLockActive: Map<string, boolean> = new Map();
+  // Per-device alert state for app/category kills, warnings, and manual lock,
+  // since foreground app decisions are per device.
+  private deviceEnfState: Map<string, DeviceEnforcementState> = new Map();
   // When each device last raised a LOCK_FAILED Slack alert (debounce).
   private lockFailedAlertAt: Map<string, number> = new Map();
 
@@ -88,26 +92,38 @@ export class WebSocketHub {
   public registerClient(deviceId: string, ws: WebSocket, platform?: Platform): void {
     this.clientSockets.set(deviceId, ws);
     console.log(`[WS Hub] Device client connected: ${deviceId}${platform ? ` (${platform})` : ''}`);
-    // Record the platform before the first SYNC_POLICY so a new Mac is seeded
-    // with the Mac default rules.
+
+    const isNewDevice = !this.store.hasDevice(deviceId);
+    const { device } = this.store.ensureDevice(deviceId, platform);
     const platformChanged = this.store.reportPlatform(deviceId, platform);
+
+    // First connection of an unknown, unlinked device raises one alert so a
+    // device whose ID changed cannot quietly slip outside its child's limits.
+    if (isNewDevice && !device.childId) {
+      notifySlack(`🆕 New unlinked device: *${deviceId}* connected for the first time — no limits apply until linked to a child in the dashboard.`);
+    }
+
     // The "device connected" Slack notice is deferred to the first heartbeat so
     // it can include the client's version and whether it is up to date.
     const conn = { announced: false };
 
-    // Send initial policy sync immediately upon connection
-    const policy = this.store.getPolicy(deviceId);
+    // Send initial policy sync immediately upon connection (same wire protocol)
+    const wirePolicy = this.store.getEffectiveWirePolicy(deviceId);
     this.sendCommandToClient(deviceId, {
       action: 'SYNC_POLICY',
-      policy
+      policy: wirePolicy
     });
 
     this.broadcastToDashboards({
       type: 'DEVICE_CONNECTED',
-      deviceId
+      deviceId,
+      device: this.store.getDeviceSummary(deviceId)
     });
-    if (platformChanged) {
-      this.broadcastToDashboards({ type: 'POLICY_UPDATED', policy });
+    if (isNewDevice || platformChanged) {
+      this.broadcastToDashboards({
+        type: 'DEVICE_UPDATED',
+        device: this.store.getDeviceSummary(deviceId)
+      });
     }
 
     let msgCount = 0;
@@ -145,9 +161,22 @@ export class WebSocketHub {
       // a reconnect that already replaced it).
       if (this.clientSockets.get(deviceId) === ws) {
         this.clientSockets.delete(deviceId);
-        // Reset enforcement edge-state so a re-login during curfew alerts again.
-        this.enfState.delete(deviceId);
-        notifySlack(`🔴 Watchtower device disconnected: *${deviceId}*`);
+        this.deviceEnfState.delete(deviceId);
+
+        const dev = this.store.getDevice(deviceId);
+        const child = dev?.childId ? this.store.getChild(dev.childId) : undefined;
+        if (child) {
+          // Only reset child lock edge-state when none of the child's
+          // devices remain connected.
+          const anySiblingConnected = this.store
+            .getDevicesForChild(child.id)
+            .some((d) => this.clientSockets.has(d.deviceId));
+          if (!anySiblingConnected) {
+            this.childLockActive.delete(child.id);
+          }
+        }
+        const ownerTag = child ? ` (${escapeSlackText(child.name)})` : '';
+        notifySlack(`🔴 Watchtower device disconnected: *${deviceId}*${ownerTag}`);
       }
 
       const session = this.store.getActiveSession(deviceId);
@@ -170,6 +199,7 @@ export class WebSocketHub {
     // Send full system snapshot to newly connected dashboard
     ws.send(JSON.stringify({
       type: 'INIT_STATE',
+      children: this.store.getAllChildren(),
       devices: this.store.getAllDevices(),
       recentTelemetry: this.store.getTelemetry(undefined, 20)
     }));
@@ -181,32 +211,69 @@ export class WebSocketHub {
 
   private logEnforcementTransitions(
     deviceId: string,
-    decision: { shouldWarn: boolean; shouldKillApp: boolean; shouldLogoffUser: boolean; reason?: string; warningMessage?: string },
+    child: Child | null,
+    decision: EnforcementDecision,
     currentApp: string
   ): void {
-    const prev = this.enfState.get(deviceId) || { warn: false, kill: false, logoff: false };
+    const safeChildName = child ? escapeSlackText(child.name) : '';
+    const ownerTag = child ? ` (${safeChildName})` : ' (unlinked)';
 
-    if (decision.shouldLogoffUser && !prev.logoff) {
-      if (decision.reason === 'BEDTIME_CURFEW') {
-        notifySlack(`🌙 *${deviceId}*: **in use during curfew** — locking screen.${currentApp ? ` (app: ${currentApp})` : ''}`);
-      } else if (decision.reason === 'EMERGENCY_LOCK') {
-        notifySlack(`🔒 *${deviceId}*: activity while emergency-locked — locking screen.`);
-      } else {
-        notifySlack(`⛔ *${deviceId}*: daily limit reached — locking screen.${decision.reason ? ` (${decision.reason})` : ''}`);
-      }
+    // Per-device alert state: manual lock, app/category kill, and warnings.
+    // Foreground app decisions differ per device, so tracking these per device
+    // prevents alternating heartbeats from two devices from flapping alerts.
+    const prevDev = this.deviceEnfState.get(deviceId) || { warn: false, kill: false, manualLock: false };
+    const isManualLock = decision.shouldLogoffUser && decision.reason === 'MANUAL_LOCK';
+    const isKill = decision.shouldKillApp;
+    const isWarnOnly = decision.shouldWarn && !decision.shouldLogoffUser && !decision.shouldKillApp;
+
+    if (isManualLock && !prevDev.manualLock) {
+      notifySlack(`🔒 *${deviceId}*${ownerTag}: activity while manually locked — locking screen.`);
     }
-    if (decision.shouldKillApp && !prev.kill) {
-      notifySlack(`🛑 *${deviceId}*: app limit reached — terminating *${currentApp || 'app'}*.${decision.reason ? ` (${decision.reason})` : ''}`);
+    if (isKill && !prevDev.kill && child) {
+      notifySlack(`🛑 *${safeChildName}*: app limit reached — terminating *${currentApp || 'app'}* on *${deviceId}*.${decision.reason ? ` (${decision.reason})` : ''}`);
     }
-    if (decision.shouldWarn && !prev.warn) {
-      notifySlack(`⏳ *${deviceId}*: ${decision.warningMessage || '5-minute warning — time almost up.'}`);
+    if (isWarnOnly && !prevDev.warn && child) {
+      notifySlack(`⏳ *${safeChildName}*: ${decision.warningMessage || '5-minute warning — time almost up.'}`);
     }
 
-    this.enfState.set(deviceId, {
-      warn: decision.shouldWarn,
-      kill: decision.shouldKillApp,
-      logoff: decision.shouldLogoffUser
+    this.deviceEnfState.set(deviceId, {
+      warn: isWarnOnly,
+      kill: isKill,
+      manualLock: isManualLock
     });
+
+    // Child-wide lock dedup: global limit, bedtime, and child emergency lock.
+    // A per-device MANUAL_LOCK decision must NOT reset the child-wide lock state.
+    if (!child || isManualLock) return;
+
+    const prevChildLock = this.childLockActive.get(child.id) ?? false;
+    const isChildLock =
+      decision.shouldLogoffUser &&
+      (decision.reason === 'GLOBAL_LIMIT_EXHAUSTED' ||
+        decision.reason === 'BEDTIME_CURFEW' ||
+        decision.reason === 'EMERGENCY_LOCK');
+
+    if (isChildLock && !prevChildLock) {
+      if (decision.reason === 'BEDTIME_CURFEW') {
+        notifySlack(`🌙 *${safeChildName}*: **in use during curfew** — locking devices.${currentApp ? ` (app: ${currentApp})` : ''}`);
+      } else if (decision.reason === 'EMERGENCY_LOCK') {
+        notifySlack(`🔒 *${safeChildName}*: activity while emergency-locked — locking devices.`);
+      } else {
+        notifySlack(`⛔ *${safeChildName}*: daily limit reached — locking devices.${decision.reason ? ` (${decision.reason})` : ''}`);
+      }
+
+      // Immediately lock every other connected device linked to this child as well.
+      this.sendCommandToChildDevices(
+        child.id,
+        {
+          action: 'LOCK_NOW',
+          message: decision.warningMessage || 'Screen time limit reached.'
+        },
+        (d) => d.deviceId !== deviceId
+      );
+    }
+
+    this.childLockActive.set(child.id, isChildLock);
   }
 
   // Resolve whether the just-connected device runs the latest release, then
@@ -221,7 +288,7 @@ export class WebSocketHub {
     // runs watchtower-macos-arm64, not watchtower.exe.
     let platform: Platform = 'windows';
     try {
-      platform = policyPlatform(this.store.getPolicy(deviceId));
+      platform = this.store.getDevice(deviceId)?.platform ?? 'windows';
     } catch {
       platform = 'windows';
     }
@@ -236,6 +303,8 @@ export class WebSocketHub {
 
     this.store.markDeviceVersionStatus(deviceId, clientVersion, binaryHash, isLatest);
 
+    const child = this.store.getChildForDevice(deviceId);
+    const ownerTag = child ? ` (${escapeSlackText(child.name)})` : '';
     const versionLabel = clientVersion ? `v${clientVersion}` : 'unknown version';
     // Windows clients check every 30 minutes; the macOS helper every 6 hours.
     const updateWindow = platform === 'macos' ? '~6h' : '~30m';
@@ -245,7 +314,7 @@ export class WebSocketHub {
         : isLatest === false
           ? `⚠️ outdated — will auto-update within ${updateWindow}`
           : 'ℹ️ version status unknown';
-    notifySlack(`🟢 Watchtower device connected: *${deviceId}* — ${versionLabel} (${hint})`);
+    notifySlack(`🟢 Watchtower device connected: *${deviceId}*${ownerTag} — ${versionLabel} (${hint})`);
 
     this.broadcastToDashboards({
       type: 'DEVICE_VERSION',
@@ -279,7 +348,15 @@ export class WebSocketHub {
         appDisplayName: typeof m.appDisplayName === 'string' ? m.appDisplayName : undefined
       };
 
-      const { decision, policy, usage, policyChanged } = this.store.recordHeartbeat(payload);
+      const {
+        decision,
+        device,
+        child,
+        usage,
+        childUsage,
+        childChanged,
+        deviceChanged
+      } = this.store.recordHeartbeat(payload);
 
       // First heartbeat of this connection: announce the device (with version
       // and whether it is up to date) to Slack and the dashboards, exactly once.
@@ -288,24 +365,33 @@ export class WebSocketHub {
         void this.announceClientConnect(deviceId, payload.clientVersion, payload.binaryHash);
       }
 
-      // e.g. the daily bonus rolled over at device-local midnight
-      if (policyChanged) {
-        this.broadcastToDashboards({ type: 'POLICY_UPDATED', policy });
+      if (childChanged && child) {
+        this.broadcastToDashboards({
+          type: 'CHILD_UPDATED',
+          summary: this.store.getChildSummary(child.id)
+        });
+      }
+      if (deviceChanged) {
+        this.broadcastToDashboards({
+          type: 'DEVICE_UPDATED',
+          device: this.store.getDeviceSummary(deviceId)
+        });
       }
 
-      // Log enforcement events on their rising edge only.
-      this.logEnforcementTransitions(deviceId, decision, payload.currentApp);
+      // Log enforcement events on their rising edge only (per child for limits/curfew, per device for manual lock).
+      this.logEnforcementTransitions(deviceId, child, decision, payload.currentApp);
 
-      // Reply back to client with heartbeat ACK and enforcement decision
+      // Reply back to client with heartbeat ACK and enforcement decision (unchanged wire protocol)
+      const wirePolicy = this.store.getEffectiveWirePolicy(deviceId);
       const response = {
         type: 'HEARTBEAT_ACK',
         decision,
         policyVersion: Date.now(),
         policy: {
-          dailyGlobalLimitSeconds: policy.dailyGlobalLimitSeconds,
-          bonusSecondsToday: policy.bonusSecondsToday,
-          warningThresholdSeconds: policy.warningThresholdSeconds,
-          emergencyLock: policy.emergencyLock
+          dailyGlobalLimitSeconds: wirePolicy.dailyGlobalLimitSeconds,
+          bonusSecondsToday: wirePolicy.bonusSecondsToday,
+          warningThresholdSeconds: wirePolicy.warningThresholdSeconds,
+          emergencyLock: wirePolicy.emergencyLock
         }
       };
       ws.send(JSON.stringify(response));
@@ -314,8 +400,11 @@ export class WebSocketHub {
       this.broadcastToDashboards({
         type: 'DEVICE_ACTIVITY_UPDATE',
         deviceId,
+        childId: device.childId,
+        device: this.store.getDeviceSummary(deviceId),
         session: this.store.getActiveSession(deviceId),
         usageToday: usage,
+        childUsageToday: childUsage,
         decision
       });
 
@@ -351,7 +440,7 @@ export class WebSocketHub {
   }
 
   // The client could not lock the device. Alert the parent on Slack, at most
-  // once per device per LOCK_FAILED_ALERT_INTERVAL_MS.
+  // once per device per LOCK_FAILED_ALERT_INTERVAL_MS, naming the child if linked.
   private handleLockFailed(deviceId: string, reason: string | undefined): void {
     const cleanReason = reason ? sanitizeForSlack(reason) : '';
     console.warn(`[WS Hub] Lock failed on ${deviceId}${cleanReason ? `: ${cleanReason}` : ''}`);
@@ -359,7 +448,9 @@ export class WebSocketHub {
     const last = this.lockFailedAlertAt.get(deviceId);
     if (last !== undefined && now - last < LOCK_FAILED_ALERT_INTERVAL_MS) return;
     this.lockFailedAlertAt.set(deviceId, now);
-    notifySlack(`🔓 *${deviceId}*: the client could not lock the screen${cleanReason ? ` (${cleanReason})` : ''}. The device may still be usable.`);
+    const child = this.store.getChildForDevice(deviceId);
+    const ownerTag = child ? ` (${escapeSlackText(child.name)})` : '';
+    notifySlack(`🔓 *${deviceId}*${ownerTag}: the client could not lock the screen${cleanReason ? ` (${cleanReason})` : ''}. The device may still be usable.`);
   }
 
   // Disconnect a device's socket (if any) and drop its in-memory hub state.
@@ -370,7 +461,7 @@ export class WebSocketHub {
       try { ws.close(4003, 'Device removed'); } catch { /* ignore */ }
       this.clientSockets.delete(deviceId);
     }
-    this.enfState.delete(deviceId);
+    this.deviceEnfState.delete(deviceId);
     this.lockFailedAlertAt.delete(deviceId);
     this.broadcastToDashboards({ type: 'DEVICE_REMOVED', deviceId });
   }
@@ -387,15 +478,60 @@ export class WebSocketHub {
     return false;
   }
 
-  public broadcastPolicyUpdate(policy: DevicePolicy): void {
-    this.sendCommandToClient(policy.deviceId, {
+  public sendCommandToChildDevices(
+    childId: string,
+    command: ServerCommand,
+    filter?: (device: DeviceRecord) => boolean
+  ): number {
+    let sent = 0;
+    for (const device of this.store.getDevicesForChild(childId)) {
+      if (filter && !filter(device)) continue;
+      if (this.sendCommandToClient(device.deviceId, command)) {
+        sent++;
+      }
+    }
+    return sent;
+  }
+
+  public broadcastChildUpdate(child: Child): void {
+    for (const device of this.store.getDevicesForChild(child.id)) {
+      this.sendCommandToClient(device.deviceId, {
+        action: 'SYNC_POLICY',
+        policy: this.store.getEffectiveWirePolicy(device.deviceId)
+      });
+    }
+
+    this.broadcastToDashboards({
+      type: 'CHILD_UPDATED',
+      summary: this.store.getChildSummary(child.id)
+    });
+  }
+
+  public broadcastChildCreated(child: Child): void {
+    this.broadcastToDashboards({
+      type: 'CHILD_CREATED',
+      summary: this.store.getChildSummary(child.id)
+    });
+  }
+
+  public broadcastChildDeleted(childId: string): void {
+    this.childLockActive.delete(childId);
+    this.broadcastToDashboards({
+      type: 'CHILD_DELETED',
+      childId
+    });
+  }
+
+  public broadcastDeviceUpdate(deviceId: string): void {
+    this.sendCommandToClient(deviceId, {
       action: 'SYNC_POLICY',
-      policy
+      policy: this.store.getEffectiveWirePolicy(deviceId)
     });
 
     this.broadcastToDashboards({
-      type: 'POLICY_UPDATED',
-      policy
+      type: 'DEVICE_UPDATED',
+      device: this.store.getDeviceSummary(deviceId),
+      children: this.store.getAllChildren()
     });
   }
 

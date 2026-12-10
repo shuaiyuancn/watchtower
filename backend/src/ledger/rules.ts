@@ -2,11 +2,39 @@ import {
   AppCategory, 
   AppRule,
   BedtimeWindow,
+  ChildPolicy,
   DevicePolicy,
-  DailyUsageSummary, 
+  UsageSummary,
   EnforcementDecision,
   Platform
 } from '../types.js';
+
+export interface EnforcementOptions {
+  manualLock?: boolean;
+  platform?: Platform;
+}
+
+/**
+ * Default policy settings for a newly created child (unrestricted baseline
+ * until the parent sets limits or bedtime).
+ */
+export function createDefaultChildPolicy(): ChildPolicy {
+  return {
+    dailyGlobalLimitSeconds: 86400, // 24 hours (unlimited baseline)
+    warningThresholdSeconds: 300, // 5 minutes
+    emergencyLock: false,
+    bonusSecondsToday: 0,
+    bedtime: {
+      enabled: false,
+      startHour: 21,
+      startMinute: 0,
+      endHour: 7,
+      endMinute: 0
+    },
+    categoryLimits: [],
+    appRules: []
+  };
+}
 
 /**
  * Read a platform from untrusted input (WebSocket query or HEARTBEAT field).
@@ -160,40 +188,48 @@ export function isSystemSurface(appIdentifier: string): boolean {
 }
 
 /** The word a warning uses for the device being locked. */
-function lockedNoun(policy: DevicePolicy): string {
-  return policyPlatform(policy) === 'macos' ? 'Mac' : 'PC';
+function lockedNoun(platform: Platform): string {
+  return platform === 'macos' ? 'Mac' : 'PC';
 }
 
 /**
  * Resolve an app identifier (executable name on Windows, bundle identifier on
- * macOS) to its category. Lowercased exact match: the policy's rules first,
- * then the platform's built-in list.
+ * macOS) to its category. Lowercased exact match: the child's policy rules
+ * first, then the device platform's built-in list.
  */
-export function resolveAppCategory(executableName: string, policy: DevicePolicy): { category: AppCategory; rule?: AppRule } {
+export function resolveAppCategory(
+  executableName: string,
+  policy?: (Pick<ChildPolicy, 'appRules'> & { platform?: Platform }) | null,
+  platform?: Platform
+): { category: AppCategory; rule?: AppRule } {
   const norm = executableName.trim().toLowerCase();
-  
-  // Check policy-specific rules first
-  const customRule = policy.appRules.find(r => r.executableName.toLowerCase() === norm);
+  const effectivePlatform = platform ?? (policy ? policyPlatform(policy) : 'windows');
+
+  // Check child/policy-specific rules first
+  const customRule = policy?.appRules.find(r => r.executableName.toLowerCase() === norm);
   if (customRule) {
     return { category: customRule.category, rule: customRule };
   }
-  
+
   // Check the platform's default knowledge base
-  const defaultRule = defaultAppRulesFor(policyPlatform(policy)).find(r => r.executableName.toLowerCase() === norm);
+  const defaultRule = defaultAppRulesFor(effectivePlatform).find(r => r.executableName.toLowerCase() === norm);
   if (defaultRule) {
     return { category: defaultRule.category, rule: defaultRule };
   }
-  
+
   return { category: 'Other' };
 }
 
 /**
  * The base daily screen-time limit for the given day. If the policy defines a
  * per-weekday schedule (7 entries, index 0 = Sunday), that value wins; otherwise
- * the single dailyGlobalLimitSeconds applies. `now` is the device-local instant,
- * so getUTCDay() yields the device's local weekday.
+ * the single dailyGlobalLimitSeconds applies. `now` is the child-local instant,
+ * so getUTCDay() yields the child's local weekday.
  */
-export function getBaseDailyLimitSeconds(policy: DevicePolicy, now: Date = new Date()): number {
+export function getBaseDailyLimitSeconds(
+  policy: Pick<ChildPolicy, 'dailyGlobalLimitSeconds' | 'dailyLimitsByWeekday'>,
+  now: Date = new Date()
+): number {
   const schedule = policy.dailyLimitsByWeekday;
   if (Array.isArray(schedule) && schedule.length === 7) {
     const v = schedule[now.getUTCDay()];
@@ -202,7 +238,7 @@ export function getBaseDailyLimitSeconds(policy: DevicePolicy, now: Date = new D
   return policy.dailyGlobalLimitSeconds;
 }
 
-/** Saturday or Sunday on the device-local clock (`now` is already shifted). */
+/** Saturday or Sunday on the local clock (`now` is already shifted). */
 export function isWeekend(now: Date = new Date()): boolean {
   const day = now.getUTCDay();
   return day === 0 || day === 6;
@@ -235,18 +271,18 @@ export function normalizeBedtimeByWeekday(input: unknown): (BedtimeWindow | null
  * The curfew that starts on the given weekday (0 = Sunday): that day's override
  * if one is set and valid, otherwise the default window.
  */
-export function getBedtimeWindow(policy: DevicePolicy, weekday: number): BedtimeWindow {
+export function getBedtimeWindow(policy: Pick<ChildPolicy, 'bedtime'>, weekday: number): BedtimeWindow {
   const override = policy.bedtime.byWeekday?.[weekday];
   return isValidBedtimeWindow(override) ? override : policy.bedtime;
 }
 
-export function isBedtimeActive(policy: DevicePolicy, now: Date = new Date()): boolean {
+export function isBedtimeActive(policy: Pick<ChildPolicy, 'bedtime'>, now: Date = new Date()): boolean {
   if (!policy.bedtime || !policy.bedtime.enabled) {
     return false;
   }
 
   // Read the wall-clock via UTC getters: callers pass a Date already shifted to
-  // the device's local time, so this is timezone-independent of the server.
+  // the child's local time, so this is timezone-independent of the server.
   const currentMinutes = now.getUTCHours() * 60 + now.getUTCMinutes();
   const weekday = now.getUTCDay();
 
@@ -269,21 +305,54 @@ export function isBedtimeActive(policy: DevicePolicy, now: Date = new Date()): b
   return yStart > yEnd && currentMinutes < yEnd;
 }
 
+const EMPTY_CATEGORY_SECONDS: Record<AppCategory, number> = {
+  Games: 0,
+  Browsers: 0,
+  Social: 0,
+  Media: 0,
+  Education: 0,
+  Productivity: 0,
+  System: 0,
+  Other: 0
+};
+
 export function evaluateEnforcement(
-  policy: DevicePolicy,
-  usage: DailyUsageSummary,
+  policy: (ChildPolicy & { platform?: Platform }) | null,
+  usage: UsageSummary | null,
   currentApp: string,
-  now: Date = new Date()
+  now: Date = new Date(),
+  options?: EnforcementOptions
 ): EnforcementDecision {
+  const platform: Platform = options?.platform ?? (policy ? policyPlatform(policy) : 'windows');
+
+  // Unlinked device: no limits, bedtime or app rules apply. Manual lock is the
+  // only control.
+  if (!policy) {
+    if (options?.manualLock) {
+      return {
+        shouldKillApp: false,
+        shouldLogoffUser: true,
+        shouldWarn: true,
+        warningMessage: 'This device is currently locked by your parent.',
+        reason: 'MANUAL_LOCK'
+      };
+    }
+    return {
+      shouldKillApp: false,
+      shouldLogoffUser: false,
+      shouldWarn: false
+    };
+  }
+
   const normApp = currentApp.trim().toLowerCase();
   // "System surfaces" (desktop shell, lock screen, no focused window). We skip
   // app/category-specific rules for these, but NOT the whole-session controls
-  // below (emergency lock, bedtime curfew, global limit) — those must apply
-  // even when the child is just sitting at the desktop.
+  // below (emergency lock, manual lock, bedtime curfew, global limit) — those
+  // must apply even when the child is just sitting at the desktop.
   const onSystemSurface = isSystemSurface(normApp);
 
-  // 1. Emergency Lock Check (applies regardless of foreground app). Lock only:
-  // open apps are left running so no work is lost.
+  // 1a. Child Emergency Lock Check (locks every device linked to the child).
+  // Lock only: open apps are left running so no work is lost.
   if (policy.emergencyLock) {
     return {
       shouldKillApp: false,
@@ -294,6 +363,17 @@ export function evaluateEnforcement(
     };
   }
 
+  // 1b. Per-device Manual Lock Check (locks only this device).
+  if (options?.manualLock) {
+    return {
+      shouldKillApp: false,
+      shouldLogoffUser: true,
+      shouldWarn: true,
+      warningMessage: 'This device is currently locked by your parent.',
+      reason: 'MANUAL_LOCK'
+    };
+  }
+
   // 2. Bedtime Curfew Check (applies regardless of foreground app). Lock only:
   // open apps are left running so no work is lost.
   if (isBedtimeActive(policy, now)) {
@@ -301,10 +381,14 @@ export function evaluateEnforcement(
       shouldKillApp: false,
       shouldLogoffUser: true,
       shouldWarn: true,
-      warningMessage: `Bedtime curfew is active. ${lockedNoun(policy)} is locked.`,
+      warningMessage: `Bedtime curfew is active. ${lockedNoun(platform)} is locked.`,
       reason: 'BEDTIME_CURFEW'
     };
   }
+
+  const totalActiveSeconds = usage?.totalActiveSeconds ?? 0;
+  const categorySeconds = usage?.categorySeconds ?? EMPTY_CATEGORY_SECONDS;
+  const appSeconds = usage?.appSeconds ?? {};
 
   // 3. Global Screen Time Limit Check (applies regardless of foreground app)
   // Base limit can vary by weekday; today's bonus (which may be negative, i.e.
@@ -312,7 +396,7 @@ export function evaluateEnforcement(
   // never the configured base.
   const baseDailyLimit = getBaseDailyLimitSeconds(policy, now);
   const effectiveGlobalLimit = baseDailyLimit + (policy.bonusSecondsToday || 0);
-  const remainingGlobalSeconds = Math.max(0, effectiveGlobalLimit - usage.totalActiveSeconds);
+  const remainingGlobalSeconds = Math.max(0, effectiveGlobalLimit - totalActiveSeconds);
 
   // Enforce whenever a base limit is configured (even if a negative bonus has
   // pushed the effective allowance to zero). Lock only, like curfew.
@@ -321,7 +405,7 @@ export function evaluateEnforcement(
       shouldKillApp: false,
       shouldLogoffUser: true,
       shouldWarn: true,
-      warningMessage: `Daily screen time limit reached! Locking ${lockedNoun(policy)}...`,
+      warningMessage: `Daily screen time limit reached! Locking ${lockedNoun(platform)}...`,
       reason: 'GLOBAL_LIMIT_EXHAUSTED',
       remainingGlobalSeconds: 0
     };
@@ -339,7 +423,7 @@ export function evaluateEnforcement(
   }
 
   // 4. Resolve App and Category
-  const { category, rule } = resolveAppCategory(normApp, policy);
+  const { category, rule } = resolveAppCategory(normApp, policy, platform);
 
   // 4a. Always Blocked App
   if (rule?.isBlockedAlways) {
@@ -367,7 +451,7 @@ export function evaluateEnforcement(
   // 4c. App-Specific Limit
   let remainingAppSeconds = Infinity;
   if (rule && rule.dailyLimitSeconds && rule.dailyLimitSeconds > 0) {
-    const usedAppSeconds = usage.appSeconds[normApp] || 0;
+    const usedAppSeconds = appSeconds[normApp] || 0;
     remainingAppSeconds = Math.max(0, rule.dailyLimitSeconds - usedAppSeconds);
     if (remainingAppSeconds <= 0) {
       return {
@@ -384,7 +468,7 @@ export function evaluateEnforcement(
   // 4d. Category Limit
   let remainingCategorySeconds = Infinity;
   if (categoryLimitConfig && categoryLimitConfig.dailyLimitSeconds > 0) {
-    const usedCategorySeconds = usage.categorySeconds[category] || 0;
+    const usedCategorySeconds = categorySeconds[category] || 0;
     remainingCategorySeconds = Math.max(0, categoryLimitConfig.dailyLimitSeconds - usedCategorySeconds);
     if (remainingCategorySeconds <= 0) {
       return {
