@@ -2,12 +2,18 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { DatabaseSync, StatementSync } from 'node:sqlite';
-import { 
-  DevicePolicy, 
-  DailyUsageSummary, 
-  ActiveSession, 
-  TelemetryEvent, 
-  ClientHeartbeatPayload, 
+import {
+  Child,
+  ChildPolicy,
+  ChildSummary,
+  ChildDailyUsageSummary,
+  DevicePolicy,
+  DeviceRecord,
+  DeviceSummary,
+  DailyUsageSummary,
+  ActiveSession,
+  TelemetryEvent,
+  ClientHeartbeatPayload,
   EnforcementDecision,
   AppActivityLog,
   HourlyUsageSummary,
@@ -15,14 +21,22 @@ import {
   Platform
 } from '../types.js';
 import {
+  createDefaultChildPolicy,
   defaultAppRulesFor,
   evaluateEnforcement,
-  isUntouchedDefaultRules,
   policyPlatform,
   resolveAppCategory,
   seedAppRules
 } from './rules.js';
-import { notifySlack } from '../notify/slack.js';
+import {
+  inferOffsetMinutesFromActivityLog,
+  isValidTimeZone,
+  localDateForTimeZone,
+  localTodayForTimeZone,
+  offsetMinutesToTimeZone
+} from './timezone.js';
+import { OverlapTracker } from './overlap.js';
+import { escapeSlackText, notifySlack } from '../notify/slack.js';
 
 // Most app identifier -> display name labels remembered per device.
 export const MAX_APP_DISPLAY_NAMES = 500;
@@ -34,13 +48,33 @@ export interface AppDatabaseLegacy {
   telemetry?: TelemetryEvent[];
 }
 
+function emptyCategorySeconds(): Record<AppCategory, number> {
+  return {
+    Games: 0,
+    Browsers: 0,
+    Social: 0,
+    Media: 0,
+    Education: 0,
+    Productivity: 0,
+    System: 0,
+    Other: 0
+  };
+}
+
 export class WatchtowerStore {
   private db: DatabaseSync;
-  private policies: Map<string, DevicePolicy> = new Map();
+  private children: Map<string, Child> = new Map();
+  private devices: Map<string, DeviceRecord> = new Map();
+  private childDailyUsage: Map<string, ChildDailyUsageSummary> = new Map();
   private dailyUsage: Map<string, DailyUsageSummary> = new Map();
   private activeSessions: Map<string, ActiveSession> = new Map();
   private telemetryLogs: TelemetryEvent[] = [];
+  private overlapTracker: OverlapTracker = new OverlapTracker();
 
+  private stmtUpsertChild!: StatementSync;
+  private stmtDeleteChild!: StatementSync;
+  private stmtUpsertDevice!: StatementSync;
+  private stmtUpsertChildDailyUsage!: StatementSync;
   private stmtUpsertPolicy!: StatementSync;
   private stmtUpsertDailyUsage!: StatementSync;
   private stmtInsertTelemetry!: StatementSync;
@@ -71,6 +105,7 @@ export class WatchtowerStore {
     this.initStatements();
     this.initSettings();
     this.migrateFromJsonIfNeeded(dir);
+    this.migrateToChildrenIfNeeded();
     this.loadFromDb();
   }
 
@@ -81,6 +116,36 @@ export class WatchtowerStore {
         value TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS children (
+        id TEXT PRIMARY KEY,
+        data TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS devices (
+        device_id TEXT PRIMARY KEY,
+        child_id TEXT,
+        manual_lock INTEGER NOT NULL DEFAULT 0,
+        platform TEXT NOT NULL DEFAULT 'windows',
+        app_display_names TEXT NOT NULL DEFAULT '{}',
+        last_utc_offset_minutes INTEGER,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_devices_child_id ON devices(child_id);
+
+      CREATE TABLE IF NOT EXISTS child_daily_usage (
+        id TEXT PRIMARY KEY,
+        child_id TEXT NOT NULL,
+        date TEXT NOT NULL,
+        total_active_seconds INTEGER NOT NULL DEFAULT 0,
+        category_seconds TEXT NOT NULL,
+        app_seconds TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_child_daily_usage_child_date ON child_daily_usage(child_id, date);
 
       CREATE TABLE IF NOT EXISTS policies (
         device_id TEXT PRIMARY KEY,
@@ -129,6 +194,40 @@ export class WatchtowerStore {
   }
 
   private initStatements(): void {
+    this.stmtUpsertChild = this.db.prepare(`
+      INSERT INTO children (id, data, updated_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        data = excluded.data,
+        updated_at = excluded.updated_at;
+    `);
+
+    this.stmtDeleteChild = this.db.prepare(`
+      DELETE FROM children WHERE id = ?;
+    `);
+
+    this.stmtUpsertDevice = this.db.prepare(`
+      INSERT INTO devices (device_id, child_id, manual_lock, platform, app_display_names, last_utc_offset_minutes, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(device_id) DO UPDATE SET
+        child_id = excluded.child_id,
+        manual_lock = excluded.manual_lock,
+        platform = excluded.platform,
+        app_display_names = excluded.app_display_names,
+        last_utc_offset_minutes = excluded.last_utc_offset_minutes,
+        updated_at = excluded.updated_at;
+    `);
+
+    this.stmtUpsertChildDailyUsage = this.db.prepare(`
+      INSERT INTO child_daily_usage (id, child_id, date, total_active_seconds, category_seconds, app_seconds, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        total_active_seconds = excluded.total_active_seconds,
+        category_seconds = excluded.category_seconds,
+        app_seconds = excluded.app_seconds,
+        updated_at = excluded.updated_at;
+    `);
+
     this.stmtUpsertPolicy = this.db.prepare(`
       INSERT INTO policies (device_id, data, updated_at)
       VALUES (?, ?, ?)
@@ -229,8 +328,9 @@ export class WatchtowerStore {
     const jsonPath = path.join(dir, 'watchtower_data.json');
     if (!fs.existsSync(jsonPath)) return;
 
-    const countRow = this.db.prepare('SELECT COUNT(*) as count FROM policies;').get() as { count: number };
-    if (countRow && countRow.count > 0) return;
+    const policyCountRow = this.db.prepare('SELECT COUNT(*) as count FROM policies;').get() as { count: number };
+    const deviceCountRow = this.db.prepare('SELECT COUNT(*) as count FROM devices;').get() as { count: number };
+    if ((policyCountRow && policyCountRow.count > 0) || (deviceCountRow && deviceCountRow.count > 0)) return;
 
     try {
       const raw = fs.readFileSync(jsonPath, 'utf-8');
@@ -277,25 +377,291 @@ export class WatchtowerStore {
     }
   }
 
-  private loadFromDb(): void {
-    // 1. Load policies
-    const policyRows = this.db.prepare('SELECT device_id, data FROM policies;').all() as Array<{
-      device_id: string;
-      data: string;
-    }>;
-    for (const row of policyRows) {
+  /**
+   * One-time migration from per-device policies to the Child entity.
+   *
+   * When there are no children yet and legacy per-device policies exist, this:
+   * 1. Creates one child named "Child".
+   * 2. Links every existing device to it.
+   * 3. Copies the policy of the most recently active device onto the child,
+   *    and sets the child's time zone from that device's offset.
+   * 4. Seeds migration-day usage on the child from the highest totalActiveSeconds
+   *    among its devices that day (with that device's category and app seconds).
+   * 5. Keeps all existing per-device history intact.
+   *
+   * Idempotent: records `children_migrated = '1'` so re-running changes nothing.
+   */
+  private migrateToChildrenIfNeeded(): void {
+    if (this.getSetting('children_migrated') === '1') return;
+
+    const childCountRow = this.db.prepare('SELECT COUNT(*) as count FROM children;').get() as { count: number };
+    if (childCountRow && childCountRow.count > 0) {
+      this.setSetting('children_migrated', '1');
+      return;
+    }
+
+    const legacyPolicyRows = this.db.prepare(
+      'SELECT device_id, data, updated_at FROM policies;'
+    ).all() as Array<{ device_id: string; data: string; updated_at: string }>;
+
+    if (legacyPolicyRows.length === 0) {
+      // Fresh store with no existing devices: mark migrated so newly connected
+      // devices stay unlinked across restarts.
+      this.setSetting('children_migrated', '1');
+      return;
+    }
+
+    // Gather activity recency signals to pick the most recently active device.
+    const activityRows = this.db.prepare(
+      'SELECT device_id, MAX(timestamp) as last_ts FROM app_activity_logs GROUP BY device_id;'
+    ).all() as Array<{ device_id: string; last_ts: string }>;
+    const lastActivityTs = new Map<string, string>(activityRows.map((r) => [r.device_id, r.last_ts]));
+
+    const usageRecencyRows = this.db.prepare(
+      'SELECT device_id, MAX(date) as last_date, MAX(updated_at) as last_updated FROM daily_usage WHERE total_active_seconds > 0 GROUP BY device_id;'
+    ).all() as Array<{ device_id: string; last_date: string; last_updated: string }>;
+    const lastUsageMap = new Map<string, { lastDate: string; lastUpdated: string }>(
+      usageRecencyRows.map((r) => [r.device_id, { lastDate: r.last_date, lastUpdated: r.last_updated }])
+    );
+
+    const parsedPolicies: Array<{ deviceId: string; policy: DevicePolicy; updatedAt: string }> = [];
+    for (const row of legacyPolicyRows) {
       try {
-        const policy: DevicePolicy = JSON.parse(row.data);
-        // Policies stored before macOS support carry no platform: Windows.
-        policy.platform = policyPlatform(policy);
-        this.policies.set(row.device_id, policy);
-      } catch (e) {
-        console.error('Error parsing policy from SQLite:', e);
+        const parsed = JSON.parse(row.data);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          console.error(`Skipping non-object legacy policy for ${row.device_id} during child migration.`);
+          continue;
+        }
+        parsedPolicies.push({
+          deviceId: row.device_id,
+          policy: parsed as DevicePolicy,
+          updatedAt: row.updated_at || ''
+        });
+      } catch (err) {
+        console.error(`Skipping corrupt legacy policy for ${row.device_id} during child migration:`, err);
       }
     }
 
-    // 2. Load today's and recent daily usage
-    const usageRows = this.db.prepare('SELECT id, device_id, date, total_active_seconds, category_seconds, app_seconds FROM daily_usage;').all() as Array<{
+    if (parsedPolicies.length === 0) {
+      this.setSetting('children_migrated', '1');
+      return;
+    }
+
+    // Sort descending by recency: latest activity log -> latest usage date/update -> policy updated_at -> deviceId.
+    parsedPolicies.sort((a, b) => {
+      const tsA = lastActivityTs.get(a.deviceId) || '';
+      const tsB = lastActivityTs.get(b.deviceId) || '';
+      if (tsA !== tsB) return tsB.localeCompare(tsA);
+
+      const uA = lastUsageMap.get(a.deviceId);
+      const uB = lastUsageMap.get(b.deviceId);
+      const dateA = uA?.lastDate || '';
+      const dateB = uB?.lastDate || '';
+      if (dateA !== dateB) return dateB.localeCompare(dateA);
+      const updA = uA?.lastUpdated || '';
+      const updB = uB?.lastUpdated || '';
+      if (updA !== updB) return updB.localeCompare(updA);
+
+      if (a.updatedAt !== b.updatedAt) return b.updatedAt.localeCompare(a.updatedAt);
+      return a.deviceId.localeCompare(b.deviceId);
+    });
+
+    const winner = parsedPolicies[0];
+    const winningPolicy = winner.policy;
+
+    // Infer each device's UTC offset from its latest activity log (if any),
+    // or from an existing devices row if present.
+    const inferDeviceOffset = (deviceId: string): number | null => {
+      const existingDev = this.db.prepare(
+        'SELECT last_utc_offset_minutes FROM devices WHERE device_id = ?;'
+      ).get(deviceId) as { last_utc_offset_minutes: number | null } | undefined;
+      if (existingDev && typeof existingDev.last_utc_offset_minutes === 'number') {
+        return existingDev.last_utc_offset_minutes;
+      }
+      const latestLog = this.db.prepare(
+        'SELECT timestamp, date, hour FROM app_activity_logs WHERE device_id = ? ORDER BY timestamp DESC LIMIT 1;'
+      ).get(deviceId) as { timestamp: string; date: string; hour: number } | undefined;
+      if (latestLog) {
+        return inferOffsetMinutesFromActivityLog(latestLog.timestamp, latestLog.date, Number(latestLog.hour));
+      }
+      return null;
+    };
+
+    const winnerOffset = inferDeviceOffset(winner.deviceId);
+    const childTimeZone = winnerOffset !== null ? offsetMinutesToTimeZone(winnerOffset) : 'UTC';
+    const childId = crypto.randomUUID();
+    const nowIso = new Date().toISOString();
+
+    const migratedChild: Child = {
+      id: childId,
+      name: 'Child',
+      timeZone: childTimeZone,
+      timeZoneAuto: winnerOffset === null,
+      dailyGlobalLimitSeconds: typeof winningPolicy.dailyGlobalLimitSeconds === 'number'
+        ? winningPolicy.dailyGlobalLimitSeconds
+        : 86400,
+      ...(winningPolicy.dailyLimitsByWeekday !== undefined
+        ? { dailyLimitsByWeekday: winningPolicy.dailyLimitsByWeekday }
+        : {}),
+      warningThresholdSeconds: typeof winningPolicy.warningThresholdSeconds === 'number'
+        ? winningPolicy.warningThresholdSeconds
+        : 300,
+      emergencyLock: Boolean(winningPolicy.emergencyLock),
+      bonusSecondsToday: typeof winningPolicy.bonusSecondsToday === 'number'
+        ? winningPolicy.bonusSecondsToday
+        : 0,
+      ...(winningPolicy.bonusDate ? { bonusDate: winningPolicy.bonusDate } : {}),
+      bedtime: winningPolicy.bedtime
+        ? { ...winningPolicy.bedtime }
+        : { enabled: false, startHour: 21, startMinute: 0, endHour: 7, endMinute: 0 },
+      categoryLimits: Array.isArray(winningPolicy.categoryLimits)
+        ? winningPolicy.categoryLimits.map((c) => ({ ...c }))
+        : [],
+      appRules: Array.isArray(winningPolicy.appRules)
+        ? winningPolicy.appRules.map((r) => ({ ...r }))
+        : []
+    };
+
+    this.db.exec('BEGIN;');
+    try {
+      this.stmtUpsertChild.run(childId, JSON.stringify(migratedChild), nowIso);
+
+      // Link every existing device to the migrated child, preserving device-owned metadata.
+      for (const entry of parsedPolicies) {
+        const platform = policyPlatform(entry.policy);
+        const appDisplayNames = entry.policy.appDisplayNames && typeof entry.policy.appDisplayNames === 'object'
+          ? entry.policy.appDisplayNames
+          : {};
+        const devOffset = inferDeviceOffset(entry.deviceId);
+        this.stmtUpsertDevice.run(
+          entry.deviceId,
+          childId,
+          entry.policy.emergencyLock ? 1 : 0,
+          platform,
+          JSON.stringify(appDisplayNames),
+          devOffset,
+          nowIso
+        );
+      }
+
+      // Seed migration-day usage on the child from the highest device total that day.
+      const migrationToday = localTodayForTimeZone(childTimeZone);
+      const todayRows = this.db.prepare(`
+        SELECT device_id, total_active_seconds, category_seconds, app_seconds
+        FROM daily_usage
+        WHERE date = ?
+        ORDER BY total_active_seconds DESC;
+      `).all(migrationToday) as Array<{
+        device_id: string;
+        total_active_seconds: number;
+        category_seconds: string;
+        app_seconds: string;
+      }>;
+
+      const migratedIds = new Set(parsedPolicies.map((p) => p.deviceId));
+      const bestToday = todayRows.find((r) => migratedIds.has(r.device_id));
+      if (bestToday && Number(bestToday.total_active_seconds) > 0) {
+        this.stmtUpsertChildDailyUsage.run(
+          this.getUsageKey(childId, migrationToday),
+          childId,
+          migrationToday,
+          Number(bestToday.total_active_seconds),
+          bestToday.category_seconds || JSON.stringify(emptyCategorySeconds()),
+          bestToday.app_seconds || '{}',
+          nowIso
+        );
+      }
+
+      this.stmtUpsertSetting.run('children_migrated', '1', nowIso);
+      this.db.exec('COMMIT;');
+      console.log(`[watchtower] Migrated ${parsedPolicies.length} device(s) into child "Child" (${childTimeZone}).`);
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      console.error('Failed migrating legacy policies to Child entity:', err);
+      throw err;
+    }
+  }
+
+  private loadFromDb(): void {
+    // 1. Load children
+    const childRows = this.db.prepare('SELECT id, data FROM children;').all() as Array<{
+      id: string;
+      data: string;
+    }>;
+    for (const row of childRows) {
+      try {
+        const child: Child = JSON.parse(row.data);
+        child.id = row.id;
+        if (!child.timeZone || !isValidTimeZone(child.timeZone)) {
+          child.timeZone = 'UTC';
+        }
+        this.children.set(row.id, child);
+      } catch (e) {
+        console.error('Error parsing child from SQLite:', e);
+      }
+    }
+
+    // 2. Load devices
+    const deviceRows = this.db.prepare(
+      'SELECT device_id, child_id, manual_lock, platform, app_display_names, last_utc_offset_minutes FROM devices;'
+    ).all() as Array<{
+      device_id: string;
+      child_id: string | null;
+      manual_lock: number;
+      platform: string;
+      app_display_names: string;
+      last_utc_offset_minutes: number | null;
+    }>;
+    for (const row of deviceRows) {
+      try {
+        const parsedNames = JSON.parse(row.app_display_names || '{}');
+        const hasNames = parsedNames && typeof parsedNames === 'object' && Object.keys(parsedNames).length > 0;
+        const device: DeviceRecord = {
+          deviceId: row.device_id,
+          childId: row.child_id && this.children.has(row.child_id) ? row.child_id : null,
+          manualLock: Boolean(row.manual_lock),
+          platform: policyPlatform({ platform: row.platform as Platform }),
+          ...(hasNames ? { appDisplayNames: parsedNames } : {}),
+          ...(typeof row.last_utc_offset_minutes === 'number'
+            ? { lastUtcOffsetMinutes: row.last_utc_offset_minutes }
+            : {})
+        };
+        this.devices.set(row.device_id, device);
+      } catch (e) {
+        console.error('Error parsing device from SQLite:', e);
+      }
+    }
+
+    // 3. Load child daily usage
+    const childUsageRows = this.db.prepare(
+      'SELECT id, child_id, date, total_active_seconds, category_seconds, app_seconds FROM child_daily_usage;'
+    ).all() as Array<{
+      id: string;
+      child_id: string;
+      date: string;
+      total_active_seconds: number;
+      category_seconds: string;
+      app_seconds: string;
+    }>;
+    for (const row of childUsageRows) {
+      try {
+        const usage: ChildDailyUsageSummary = {
+          childId: row.child_id,
+          date: row.date,
+          totalActiveSeconds: Number(row.total_active_seconds),
+          categorySeconds: { ...emptyCategorySeconds(), ...JSON.parse(row.category_seconds || '{}') },
+          appSeconds: JSON.parse(row.app_seconds || '{}')
+        };
+        this.childDailyUsage.set(row.id, usage);
+      } catch (e) {
+        console.error('Error parsing child daily usage from SQLite:', e);
+      }
+    }
+
+    // 4. Load per-device daily usage
+    const usageRows = this.db.prepare(
+      'SELECT id, device_id, date, total_active_seconds, category_seconds, app_seconds FROM daily_usage;'
+    ).all() as Array<{
       id: string;
       device_id: string;
       date: string;
@@ -309,7 +675,7 @@ export class WatchtowerStore {
           deviceId: row.device_id,
           date: row.date,
           totalActiveSeconds: Number(row.total_active_seconds),
-          categorySeconds: JSON.parse(row.category_seconds || '{}'),
+          categorySeconds: { ...emptyCategorySeconds(), ...JSON.parse(row.category_seconds || '{}') },
           appSeconds: JSON.parse(row.app_seconds || '{}')
         };
         this.dailyUsage.set(row.id, usage);
@@ -318,10 +684,10 @@ export class WatchtowerStore {
       }
     }
 
-    // 3. Load latest telemetry events
-    const telemetryRows = this.db.prepare('SELECT data FROM telemetry_events ORDER BY timestamp DESC LIMIT 500;').all() as Array<{
-      data: string;
-    }>;
+    // 5. Load latest telemetry events
+    const telemetryRows = this.db.prepare(
+      'SELECT data FROM telemetry_events ORDER BY timestamp DESC LIMIT 500;'
+    ).all() as Array<{ data: string }>;
     this.telemetryLogs = [];
     for (const row of telemetryRows.reverse()) {
       try {
@@ -333,87 +699,413 @@ export class WatchtowerStore {
   }
 
   private getTodayDateString(): string {
-    const now = new Date();
-    return now.toISOString().split('T')[0];
+    return new Date().toISOString().split('T')[0];
   }
 
-  // Local "today" for a device, using the last offset it reported (UTC if none).
-  private localTodayForDevice(deviceId: string): string {
-    const offsetMin = this.activeSessions.get(deviceId)?.utcOffsetMinutes ?? 0;
-    return new Date(Date.now() + offsetMin * 60000).toISOString().split('T')[0];
+  // Local "today" for a device: follows its child's time zone when linked,
+  // or the device's own last reported offset when unlinked.
+  public localTodayForDevice(deviceId: string, nowMs: number = Date.now()): string {
+    const device = this.devices.get(deviceId);
+    const child = device?.childId ? this.children.get(device.childId) : undefined;
+    if (child) {
+      return localTodayForTimeZone(child.timeZone, nowMs);
+    }
+    const offsetMin = this.activeSessions.get(deviceId)?.utcOffsetMinutes
+      ?? device?.lastUtcOffsetMinutes
+      ?? 0;
+    return new Date(nowMs + offsetMin * 60000).toISOString().split('T')[0];
   }
 
-  private getUsageKey(deviceId: string, dateStr: string): string {
-    return `${deviceId}_${dateStr}`;
+  private getUsageKey(ownerId: string, dateStr: string): string {
+    return `${ownerId}_${dateStr}`;
   }
 
-  // `platform` only matters when the policy does not exist yet: it picks the
-  // default app rules the new policy is seeded with. Use reportPlatform to
-  // change an existing device's platform.
-  public getPolicy(deviceId: string, platform?: Platform): DevicePolicy {
-    let policy = this.policies.get(deviceId);
-    if (!policy) {
-      const newPlatform: Platform = platform ?? 'windows';
-      // Create default policy for new device (unlimited measurement defaults)
-      policy = {
-        deviceId,
-        platform: newPlatform,
-        dailyGlobalLimitSeconds: 86400, // 24 hours (unlimited baseline)
-        warningThresholdSeconds: 300, // 5 minutes
-        emergencyLock: false,
-        bonusSecondsToday: 0,
-        bedtime: {
-          enabled: false,
-          startHour: 21,
-          startMinute: 0,
-          endHour: 7,
-          endMinute: 0
-        },
-        categoryLimits: [],
-        // Copies, so editing a stored rule never mutates the shared defaults.
-        appRules: seedAppRules(newPlatform)
-      };
-      this.updatePolicy(policy);
-    } else {
-      // Only roll over once the device has reported its offset; guessing UTC
-      // could wipe a bonus granted for the device's (different) local day.
-      const offsetMin = this.activeSessions.get(deviceId)?.utcOffsetMinutes;
-      if (typeof offsetMin === 'number') {
-        this.rolloverBonus(policy, this.localTodayForDevice(deviceId));
+  // ---- Child operations ----
+
+  private persistChild(child: Child): Child {
+    this.children.set(child.id, child);
+    const now = new Date().toISOString();
+    this.stmtUpsertChild.run(child.id, JSON.stringify(child), now);
+    return child;
+  }
+
+  private rolloverChildBonus(child: Child, today: string): boolean {
+    if (child.bonusDate === today) return false;
+    child.bonusSecondsToday = 0;
+    child.bonusDate = today;
+    this.persistChild(child);
+    return true;
+  }
+
+  public createChild(input: { name: string; timeZone?: string }): Child {
+    const name = input.name.trim();
+    if (!name || name.length > 100) {
+      throw new Error('Child name must be between 1 and 100 characters');
+    }
+
+    let timeZone = 'UTC';
+    let timeZoneAuto = true;
+    if (input.timeZone !== undefined && input.timeZone.trim() !== '') {
+      const tz = input.timeZone.trim();
+      if (!isValidTimeZone(tz)) {
+        throw new Error(`Invalid time zone: ${tz}`);
+      }
+      timeZone = tz;
+      timeZoneAuto = false;
+    }
+
+    const child: Child = {
+      id: crypto.randomUUID(),
+      name,
+      timeZone,
+      timeZoneAuto,
+      ...createDefaultChildPolicy()
+    };
+    return this.persistChild(child);
+  }
+
+  public getChild(childId: string): Child | undefined {
+    const child = this.children.get(childId);
+    if (!child) return undefined;
+    this.rolloverChildBonus(child, localTodayForTimeZone(child.timeZone));
+    return child;
+  }
+
+  public getChildForDevice(deviceId: string): Child | undefined {
+    const device = this.devices.get(deviceId);
+    if (!device?.childId) return undefined;
+    return this.getChild(device.childId);
+  }
+
+  public getDevicesForChild(childId: string): DeviceRecord[] {
+    const list: DeviceRecord[] = [];
+    for (const dev of this.devices.values()) {
+      if (dev.childId === childId) list.push(dev);
+    }
+    return list;
+  }
+
+  public updateChildMeta(childId: string, patch: { name?: string; timeZone?: string }): Child {
+    const child = this.getChild(childId);
+    if (!child) throw new Error('Child not found');
+
+    if (patch.name !== undefined) {
+      const name = patch.name.trim();
+      if (!name || name.length > 100) {
+        throw new Error('Child name must be between 1 and 100 characters');
+      }
+      child.name = name;
+    }
+    if (patch.timeZone !== undefined) {
+      const tz = patch.timeZone.trim();
+      if (!isValidTimeZone(tz)) {
+        throw new Error(`Invalid time zone: ${tz}`);
+      }
+      child.timeZone = tz;
+      child.timeZoneAuto = false;
+    }
+
+    return this.persistChild(child);
+  }
+
+  public updateChildPolicy(childId: string, patch: Partial<ChildPolicy>): Child {
+    const existing = this.getChild(childId);
+    if (!existing) throw new Error('Child not found');
+
+    const updated: Child = {
+      ...existing,
+      ...patch,
+      // Keep identity, metadata, and today's bonus/date controlled by their own methods.
+      id: existing.id,
+      name: existing.name,
+      timeZone: existing.timeZone,
+      timeZoneAuto: existing.timeZoneAuto,
+      bonusSecondsToday: existing.bonusSecondsToday,
+      bonusDate: existing.bonusDate
+    };
+    return this.persistChild(updated);
+  }
+
+  /**
+   * Delete a child. Refused while the child still has linked devices.
+   */
+  public deleteChild(childId: string): { deleted: boolean; error?: 'NOT_FOUND' | 'HAS_DEVICES' } {
+    if (!this.children.has(childId)) {
+      return { deleted: false, error: 'NOT_FOUND' };
+    }
+    if (this.getDevicesForChild(childId).length > 0) {
+      return { deleted: false, error: 'HAS_DEVICES' };
+    }
+
+    this.children.delete(childId);
+    this.overlapTracker.clearChild(childId);
+    for (const key of [...this.childDailyUsage.keys()]) {
+      if (this.childDailyUsage.get(key)?.childId === childId) {
+        this.childDailyUsage.delete(key);
       }
     }
-    return policy;
+
+    try {
+      this.stmtDeleteChild.run(childId);
+      this.db.prepare('DELETE FROM child_daily_usage WHERE child_id = ?;').run(childId);
+    } catch (err) {
+      console.error('Failed to delete child from SQLite:', err);
+    }
+
+    return { deleted: true };
+  }
+
+  // Adjust TODAY's screen time for a child only, via the per-day bonus (which
+  // may go negative). Uses the child's time zone for day rollover.
+  public adjustChildTime(childId: string, deltaSeconds: number): Child {
+    const child = this.getChild(childId);
+    if (!child) throw new Error('Child not found');
+    this.rolloverChildBonus(child, localTodayForTimeZone(child.timeZone));
+    child.bonusSecondsToday = (child.bonusSecondsToday || 0) + deltaSeconds;
+    return this.persistChild(child);
+  }
+
+  public setChildEmergencyLock(childId: string, locked: boolean): Child {
+    const child = this.getChild(childId);
+    if (!child) throw new Error('Child not found');
+    child.emergencyLock = locked;
+    return this.persistChild(child);
+  }
+
+  public getChildDailyUsage(childId: string, dateStr?: string): ChildDailyUsageSummary {
+    const child = this.children.get(childId);
+    const date = dateStr || (child ? localTodayForTimeZone(child.timeZone) : this.getTodayDateString());
+    const key = this.getUsageKey(childId, date);
+    let usage = this.childDailyUsage.get(key);
+    if (!usage) {
+      usage = {
+        date,
+        childId,
+        totalActiveSeconds: 0,
+        categorySeconds: emptyCategorySeconds(),
+        appSeconds: {}
+      };
+      this.childDailyUsage.set(key, usage);
+    }
+    return usage;
+  }
+
+  private persistChildDailyUsage(usage: ChildDailyUsageSummary): void {
+    const key = this.getUsageKey(usage.childId, usage.date);
+    const now = new Date().toISOString();
+    this.stmtUpsertChildDailyUsage.run(
+      key,
+      usage.childId,
+      usage.date,
+      usage.totalActiveSeconds,
+      JSON.stringify(usage.categorySeconds),
+      JSON.stringify(usage.appSeconds),
+      now
+    );
+  }
+
+  public getChildDailyHistory(childId: string, days: number = 14): ChildDailyUsageSummary[] {
+    try {
+      const rows = this.db.prepare(`
+        SELECT id, child_id, date, total_active_seconds, category_seconds, app_seconds
+        FROM child_daily_usage
+        WHERE child_id = ?
+        ORDER BY date DESC
+        LIMIT ?;
+      `).all(childId, days) as Array<{
+        id: string;
+        child_id: string;
+        date: string;
+        total_active_seconds: number;
+        category_seconds: string;
+        app_seconds: string;
+      }>;
+
+      return rows.map((r) => ({
+        childId: r.child_id,
+        date: r.date,
+        totalActiveSeconds: Number(r.total_active_seconds),
+        categorySeconds: { ...emptyCategorySeconds(), ...JSON.parse(r.category_seconds || '{}') },
+        appSeconds: JSON.parse(r.app_seconds || '{}')
+      }));
+    } catch (err) {
+      console.error('Error fetching child daily history from SQLite:', err);
+      return [];
+    }
+  }
+
+  public getChildSummary(childId: string): ChildSummary | undefined {
+    const child = this.getChild(childId);
+    if (!child) return undefined;
+    const today = localTodayForTimeZone(child.timeZone);
+    const linkedDevices = this.getDevicesForChild(childId).map((d) => this.getDeviceSummary(d.deviceId));
+    return {
+      child,
+      usageToday: this.getChildDailyUsage(childId, today),
+      devices: linkedDevices
+    };
+  }
+
+  public getAllChildren(): ChildSummary[] {
+    const list: ChildSummary[] = [];
+    for (const childId of this.children.keys()) {
+      const summary = this.getChildSummary(childId);
+      if (summary) list.push(summary);
+    }
+    return list;
+  }
+
+  // ---- Device operations ----
+
+  private persistDevice(device: DeviceRecord): DeviceRecord {
+    this.devices.set(device.deviceId, device);
+    const now = new Date().toISOString();
+    this.stmtUpsertDevice.run(
+      device.deviceId,
+      device.childId,
+      device.manualLock ? 1 : 0,
+      device.platform,
+      JSON.stringify(device.appDisplayNames || {}),
+      typeof device.lastUtcOffsetMinutes === 'number' ? device.lastUtcOffsetMinutes : null,
+      now
+    );
+    return device;
+  }
+
+  public hasDevice(deviceId: string): boolean {
+    return this.devices.has(deviceId);
+  }
+
+  public getDevice(deviceId: string): DeviceRecord | undefined {
+    return this.devices.get(deviceId);
+  }
+
+  /**
+   * Ensure a device record exists in the store (unlinked by default).
+   * Returns `{ device, isNew }`.
+   */
+  public ensureDevice(deviceId: string, platform?: Platform): { device: DeviceRecord; isNew: boolean } {
+    const existing = this.devices.get(deviceId);
+    if (existing) {
+      return { device: existing, isNew: false };
+    }
+    const device: DeviceRecord = {
+      deviceId,
+      childId: null,
+      manualLock: false,
+      platform: platform ?? 'windows'
+    };
+    this.persistDevice(device);
+    return { device, isNew: true };
   }
 
   /**
    * Record the platform a device reported (WebSocket connect or HEARTBEAT).
-   * Creates the policy seeded for that platform if the device is new. When the
-   * stored platform differs, it is updated, and the app rules are replaced by
-   * the new platform's defaults only if they are still exactly the old
-   * platform's untouched defaults. An absent platform changes nothing.
-   * Returns true if a stored policy changed.
+   * Creates the device record if new. An absent platform changes nothing.
+   * Returns true if a stored device record changed.
    */
   public reportPlatform(deviceId: string, platform: Platform | undefined): boolean {
     if (!platform) return false;
-    const isNew = !this.policies.has(deviceId);
-    const policy = this.getPolicy(deviceId, platform);
+    const { device, isNew } = this.ensureDevice(deviceId, platform);
     if (isNew) return true;
-    const current = policyPlatform(policy);
-    if (current === platform) return false;
-    if (isUntouchedDefaultRules(policy.appRules, current)) {
-      policy.appRules = seedAppRules(platform);
-    }
-    policy.platform = platform;
-    this.updatePolicy(policy);
+    if (device.platform === platform) return false;
+    device.platform = platform;
+    this.persistDevice(device);
     return true;
   }
 
+  /**
+   * Link a device to a child, move it to another child, or unlink it (childId = null).
+   * Usage already recorded stays with its previous owner; any legacy per-device
+   * policy row is discarded.
+   */
+  public linkDeviceToChild(deviceId: string, childId: string | null): DeviceRecord {
+    if (childId !== null && !this.children.has(childId)) {
+      throw new Error('Child not found');
+    }
+    const { device } = this.ensureDevice(deviceId);
+    device.childId = childId;
+    this.persistDevice(device);
+
+    // Discard any legacy per-device policy row for this device.
+    try {
+      this.db.prepare('DELETE FROM policies WHERE device_id = ?;').run(deviceId);
+    } catch {
+      // ignore
+    }
+
+    // When a child has no explicit time zone yet, inherit it from the first
+    // linked device's reported offset (if already known).
+    if (childId !== null) {
+      const child = this.children.get(childId);
+      const offset = this.activeSessions.get(deviceId)?.utcOffsetMinutes ?? device.lastUtcOffsetMinutes;
+      if (child && child.timeZoneAuto && typeof offset === 'number') {
+        child.timeZone = offsetMinutesToTimeZone(offset);
+        child.timeZoneAuto = false;
+        this.persistChild(child);
+      }
+    }
+
+    return device;
+  }
+
+  public setDeviceManualLock(deviceId: string, locked: boolean): DeviceRecord {
+    const { device } = this.ensureDevice(deviceId);
+    device.manualLock = Boolean(locked);
+    return this.persistDevice(device);
+  }
+
+  /**
+   * Construct a wire-format DevicePolicy snapshot for SYNC_POLICY / HEARTBEAT_ACK
+   * so installed Windows and macOS clients keep working without changes.
+   */
+  public getEffectiveWirePolicy(deviceId: string): DevicePolicy {
+    const { device } = this.ensureDevice(deviceId);
+    const child = device.childId ? this.getChild(device.childId) : undefined;
+    if (child) {
+      return {
+        deviceId,
+        dailyGlobalLimitSeconds: child.dailyGlobalLimitSeconds,
+        dailyLimitsByWeekday: child.dailyLimitsByWeekday,
+        warningThresholdSeconds: child.warningThresholdSeconds,
+        emergencyLock: Boolean(child.emergencyLock || device.manualLock),
+        bonusSecondsToday: child.bonusSecondsToday,
+        bonusDate: child.bonusDate,
+        bedtime: child.bedtime,
+        categoryLimits: child.categoryLimits,
+        appRules: child.appRules,
+        platform: device.platform,
+        ...(device.appDisplayNames ? { appDisplayNames: device.appDisplayNames } : {})
+      };
+    }
+
+    // Unlinked device: no limits, bedtime or app rules; manual lock only.
+    return {
+      deviceId,
+      dailyGlobalLimitSeconds: 86400,
+      warningThresholdSeconds: 300,
+      emergencyLock: device.manualLock,
+      bonusSecondsToday: 0,
+      bedtime: {
+        enabled: false,
+        startHour: 21,
+        startMinute: 0,
+        endHour: 7,
+        endMinute: 0
+      },
+      categoryLimits: [],
+      appRules: seedAppRules(device.platform),
+      platform: device.platform,
+      ...(device.appDisplayNames ? { appDisplayNames: device.appDisplayNames } : {})
+    };
+  }
+
   // Remember the display name a client reported for an app identifier, so the
-  // dashboard can label it. Display only. Returns true if the policy changed.
-  private rememberDisplayName(policy: DevicePolicy, normApp: string, displayName: string | undefined): boolean {
+  // dashboard can label it. Display only. Returns true if the device changed.
+  private rememberDisplayName(device: DeviceRecord, normApp: string, displayName: string | undefined): boolean {
     const name = (displayName || '').trim().slice(0, MAX_DISPLAY_NAME_LENGTH);
     if (!normApp || !name || name.toLowerCase() === normApp) return false;
-    const names = policy.appDisplayNames ?? {};
+    const names = device.appDisplayNames ?? {};
     if (names[normApp] === name) return false;
     if (!(normApp in names)) {
       const keys = Object.keys(names);
@@ -423,29 +1115,12 @@ export class WatchtowerStore {
       }
     }
     names[normApp] = name;
-    policy.appDisplayNames = names;
-    this.updatePolicy(policy);
+    device.appDisplayNames = names;
+    this.persistDevice(device);
     return true;
   }
 
-  // Zero the bonus when it belongs to an earlier device-local day. Returns
-  // true if the policy changed (and was persisted).
-  private rolloverBonus(policy: DevicePolicy, today: string): boolean {
-    if (policy.bonusDate === today) return false;
-    policy.bonusSecondsToday = 0;
-    policy.bonusDate = today;
-    this.updatePolicy(policy);
-    return true;
-  }
-
-  public updatePolicy(policy: DevicePolicy): DevicePolicy {
-    this.policies.set(policy.deviceId, policy);
-    const now = new Date().toISOString();
-    this.stmtUpsertPolicy.run(policy.deviceId, JSON.stringify(policy), now);
-    return policy;
-  }
-
-  public getDailyUsage(deviceId: string, dateStr: string = this.getTodayDateString()): DailyUsageSummary {
+  public getDailyUsage(deviceId: string, dateStr: string = this.localTodayForDevice(deviceId)): DailyUsageSummary {
     const key = this.getUsageKey(deviceId, dateStr);
     let usage = this.dailyUsage.get(key);
     if (!usage) {
@@ -453,16 +1128,7 @@ export class WatchtowerStore {
         date: dateStr,
         deviceId,
         totalActiveSeconds: 0,
-        categorySeconds: {
-          Games: 0,
-          Browsers: 0,
-          Social: 0,
-          Media: 0,
-          Education: 0,
-          Productivity: 0,
-          System: 0,
-          Other: 0
-        },
+        categorySeconds: emptyCategorySeconds(),
         appSeconds: {}
       };
       this.dailyUsage.set(key, usage);
@@ -486,42 +1152,87 @@ export class WatchtowerStore {
 
   public recordHeartbeat(payload: ClientHeartbeatPayload): {
     decision: EnforcementDecision;
-    policy: DevicePolicy;
+    device: DeviceRecord;
+    child: Child | null;
     usage: DailyUsageSummary;
-    policyChanged: boolean;
+    childUsage: ChildDailyUsageSummary | null;
+    childChanged: boolean;
+    deviceChanged: boolean;
   } {
-    // Evaluate everything in the device's local time (bedtime, daily reset,
-    // hour buckets) using the offset the client reports, so it is independent
-    // of the server's timezone.
-    const offsetMin = typeof payload.utcOffsetMinutes === 'number' ? payload.utcOffsetMinutes : 0;
-    const localNow = new Date(Date.now() + offsetMin * 60000);
-    const today = localNow.toISOString().split('T')[0];
-    // Yesterday's bonus never carries into a new device-local day. getPolicy may
-    // already roll it over, so detect the change by its date.
-    const prevBonusDate = this.policies.get(payload.deviceId)?.bonusDate;
-    // A HEARTBEAT without a platform (every Windows client today) changes nothing.
+    const nowMs = Date.now();
+    const { device, isNew } = this.ensureDevice(payload.deviceId, payload.platform);
     const platformChanged = this.reportPlatform(payload.deviceId, payload.platform);
-    const policy = this.getPolicy(payload.deviceId);
-    this.rolloverBonus(policy, today);
     const normApp = (payload.currentApp || '').trim().toLowerCase();
-    const displayNameChanged = this.rememberDisplayName(policy, normApp, payload.appDisplayName);
-    const policyChanged = policy.bonusDate !== prevBonusDate || platformChanged || displayNameChanged;
-    const usage = this.getDailyUsage(payload.deviceId, today);
+    const displayNameChanged = this.rememberDisplayName(device, normApp, payload.appDisplayName);
+
+    let offsetPersisted = false;
+    if (typeof payload.utcOffsetMinutes === 'number' && device.lastUtcOffsetMinutes !== payload.utcOffsetMinutes) {
+      device.lastUtcOffsetMinutes = payload.utcOffsetMinutes;
+      this.persistDevice(device);
+      offsetPersisted = true;
+    }
+    const deviceChanged = isNew || platformChanged || displayNameChanged || offsetPersisted;
+
+    const child = device.childId ? this.children.get(device.childId) ?? null : null;
+    let childChanged = false;
+
+    // If the child has not yet acquired a time zone, take it from this first
+    // device's reported offset before computing local time.
+    if (child && child.timeZoneAuto && typeof payload.utcOffsetMinutes === 'number') {
+      child.timeZone = offsetMinutesToTimeZone(payload.utcOffsetMinutes);
+      child.timeZoneAuto = false;
+      this.persistChild(child);
+      childChanged = true;
+    }
+
+    // Linked devices follow their child's time zone; unlinked devices follow
+    // their own reported UTC offset.
+    const reportedOffsetMin = typeof payload.utcOffsetMinutes === 'number' ? payload.utcOffsetMinutes : 0;
+    const localNow = child
+      ? localDateForTimeZone(child.timeZone, nowMs)
+      : new Date(nowMs + reportedOffsetMin * 60000);
+    const today = localNow.toISOString().split('T')[0];
+
+    if (child) {
+      if (this.rolloverChildBonus(child, today)) {
+        childChanged = true;
+      }
+    }
+
+    const deviceUsage = this.getDailyUsage(payload.deviceId, today);
+    const childUsage = child ? this.getChildDailyUsage(child.id, today) : null;
 
     const delta = Math.max(0, Math.min(payload.elapsedActiveDeltaSeconds || 0, 60)); // safety cap
+    const { category } = resolveAppCategory(normApp, child, device.platform);
 
     if (!payload.isIdle && delta > 0 && normApp) {
-      // Accumulate active time
-      usage.totalActiveSeconds += delta;
-      
-      const { category } = resolveAppCategory(normApp, policy);
-      usage.categorySeconds[category] = (usage.categorySeconds[category] || 0) + delta;
-      usage.appSeconds[normApp] = (usage.appSeconds[normApp] || 0) + delta;
+      // 1. Always accumulate per-device usage
+      deviceUsage.totalActiveSeconds += delta;
+      deviceUsage.categorySeconds[category] = (deviceUsage.categorySeconds[category] || 0) + delta;
+      deviceUsage.appSeconds[normApp] = (deviceUsage.appSeconds[normApp] || 0) + delta;
 
-      // Record chronological activity log or extend continuous activity block
+      // 2. If linked, merge overlapping use into the child's shared usage record
+      if (child && childUsage) {
+        const startMs = nowMs - delta * 1000;
+        const addedTotal = this.overlapTracker.recordInterval(child.id, today, 'total', device.deviceId, startMs, nowMs);
+        const addedCategory = this.overlapTracker.recordInterval(child.id, today, `cat:${category}`, device.deviceId, startMs, nowMs);
+        const addedApp = this.overlapTracker.recordInterval(child.id, today, `app:${normApp}`, device.deviceId, startMs, nowMs);
+
+        if (addedTotal > 0) {
+          childUsage.totalActiveSeconds += addedTotal;
+        }
+        if (addedCategory > 0) {
+          childUsage.categorySeconds[category] = (childUsage.categorySeconds[category] || 0) + addedCategory;
+        }
+        if (addedApp > 0) {
+          childUsage.appSeconds[normApp] = (childUsage.appSeconds[normApp] || 0) + addedApp;
+        }
+        this.persistChildDailyUsage(childUsage);
+      }
+
+      // 3. Record chronological per-device activity log or extend continuous block
       try {
-        const now = new Date();
-        const nowMs = now.getTime();
+        const now = new Date(nowMs);
         const last = this.lastActivityMap.get(payload.deviceId);
         const winTitle = payload.windowTitle || '';
 
@@ -558,23 +1269,23 @@ export class WatchtowerStore {
         console.error('Failed to insert/update activity log:', err);
       }
     } else if (payload.isIdle) {
-      // User is idle, reset continuous session for next active app
+      // Device is idle, reset continuous session for next active app
       this.lastActivityMap.delete(payload.deviceId);
     }
 
-    // Tamper signals: compare against the previous heartbeat's reported state.
+    // Tamper signals stay per device and name the child (if linked).
     const prevSession = this.activeSessions.get(payload.deviceId);
+    const ownerTag = child ? ` (${escapeSlackText(child.name)})` : ' (unlinked)';
     if (prevSession && typeof prevSession.utcOffsetMinutes === 'number'
-        && prevSession.utcOffsetMinutes !== offsetMin) {
-      notifySlack(`🕗 *${payload.deviceId}*: reported timezone offset changed ${prevSession.utcOffsetMinutes} → ${offsetMin} min (possible curfew-dodge).`);
+        && prevSession.utcOffsetMinutes !== reportedOffsetMin) {
+      notifySlack(`🕗 *${payload.deviceId}*${ownerTag}: reported timezone offset changed ${prevSession.utcOffsetMinutes} → ${reportedOffsetMin} min (possible curfew-dodge).`);
     }
     if (payload.autoUpdate === false
         && (prevSession?.autoUpdate === undefined || prevSession.autoUpdate === true)) {
-      notifySlack(`⚠️ *${payload.deviceId}*: client auto-update is DISABLED (tamper signal).`);
+      notifySlack(`⚠️ *${payload.deviceId}*${ownerTag}: client auto-update is DISABLED (tamper signal).`);
     }
 
     // Update active session
-    const { category } = resolveAppCategory(normApp, policy);
     this.activeSessions.set(payload.deviceId, {
       deviceId: payload.deviceId,
       currentApp: payload.currentApp,
@@ -583,9 +1294,9 @@ export class WatchtowerStore {
       category,
       isIdle: payload.isIdle,
       idleSeconds: payload.idleSeconds,
-      lastHeartbeat: new Date().toISOString(),
+      lastHeartbeat: new Date(nowMs).toISOString(),
       connected: true,
-      utcOffsetMinutes: offsetMin,
+      utcOffsetMinutes: reportedOffsetMin,
       autoUpdate: payload.autoUpdate,
       clientVersion: payload.clientVersion ?? prevSession?.clientVersion,
       binaryHash: payload.binaryHash ?? prevSession?.binaryHash,
@@ -594,13 +1305,27 @@ export class WatchtowerStore {
       isLatest: prevSession?.isLatest ?? null
     });
 
-    const decision = evaluateEnforcement(policy, usage, payload.currentApp, localNow);
-    this.persistDailyUsage(usage);
+    const decision = evaluateEnforcement(
+      child,
+      childUsage,
+      payload.currentApp,
+      localNow,
+      { manualLock: device.manualLock, platform: device.platform }
+    );
+    this.persistDailyUsage(deviceUsage);
 
-    return { decision, policy, usage, policyChanged };
+    return {
+      decision,
+      device,
+      child,
+      usage: deviceUsage,
+      childUsage,
+      childChanged,
+      deviceChanged
+    };
   }
 
-  public getTimeline(deviceId: string, date: string = this.getTodayDateString(), limit: number = 1000, hour?: number): AppActivityLog[] {
+  public getTimeline(deviceId: string, date: string = this.localTodayForDevice(deviceId), limit: number = 1000, hour?: number): AppActivityLog[] {
     try {
       let sql = `
         SELECT id, device_id, app, window_title, category, timestamp, date, hour, duration_seconds
@@ -641,7 +1366,7 @@ export class WatchtowerStore {
         if (current) {
           const currentTime = new Date(current.timestamp).getTime();
           const currentEndTime = current.endTime ? new Date(current.endTime).getTime() : currentTime + current.durationSeconds * 1000;
-          
+
           const gapMs = itemTime - currentEndTime;
           const isContiguous = gapMs >= -5000 && gapMs <= 90000;
 
@@ -683,7 +1408,7 @@ export class WatchtowerStore {
     }
   }
 
-  public getHourlyBreakdown(deviceId: string, date: string = this.getTodayDateString()): HourlyUsageSummary[] {
+  public getHourlyBreakdown(deviceId: string, date: string = this.localTodayForDevice(deviceId)): HourlyUsageSummary[] {
     const hourlyMap = new Map<number, HourlyUsageSummary>();
     for (let h = 0; h < 24; h++) {
       hourlyMap.set(h, {
@@ -743,11 +1468,11 @@ export class WatchtowerStore {
         app_seconds: string;
       }>;
 
-      return rows.map(r => ({
+      return rows.map((r) => ({
         deviceId: r.device_id,
         date: r.date,
         totalActiveSeconds: Number(r.total_active_seconds),
-        categorySeconds: JSON.parse(r.category_seconds || '{}'),
+        categorySeconds: { ...emptyCategorySeconds(), ...JSON.parse(r.category_seconds || '{}') },
         appSeconds: JSON.parse(r.app_seconds || '{}')
       }));
     } catch (err) {
@@ -765,46 +1490,78 @@ export class WatchtowerStore {
   }
 
   /**
-   * Persist an app -> category override on the device policy and retroactively
-   * re-label stored activity so the timeline and category totals reflect it.
+   * Persist an app -> category override on the child's policy and retroactively
+   * re-label stored activity so the child's and its linked devices' timelines
+   * and category totals reflect it.
    */
-  public reassignAppCategory(deviceId: string, app: string, newCategory: AppCategory): DevicePolicy {
+  public reassignChildAppCategory(childId: string, app: string, newCategory: AppCategory): Child {
     const norm = app.trim().toLowerCase();
-    const policy = this.getPolicy(deviceId);
-    const oldCategory = resolveAppCategory(norm, policy).category;
+    const child = this.getChild(childId);
+    if (!child) throw new Error('Child not found');
 
-    // Upsert a policy rule (checked before the default knowledge base).
-    const existing = policy.appRules.find(r => r.executableName.toLowerCase() === norm);
+    const linkedDevices = this.getDevicesForChild(childId);
+    const linkedDeviceIds = new Set(linkedDevices.map((d) => d.deviceId));
+
+    // Resolve the app's previous category across custom rules and built-in lists.
+    const winResolved = resolveAppCategory(norm, child, 'windows');
+    const macResolved = resolveAppCategory(norm, child, 'macos');
+    const oldCategory = winResolved.rule ? winResolved.category : macResolved.category;
+
+    // Look up a human-readable display name from any linked device or built-in list.
+    let rememberedLabel: string | undefined;
+    for (const d of linkedDevices) {
+      if (d.appDisplayNames?.[norm]) {
+        rememberedLabel = d.appDisplayNames[norm];
+        break;
+      }
+    }
+
+    const existing = child.appRules.find((r) => r.executableName.toLowerCase() === norm);
     if (existing) {
       existing.category = newCategory;
     } else {
-      const known = defaultAppRulesFor(policyPlatform(policy)).find(r => r.executableName.toLowerCase() === norm);
-      policy.appRules.push({
+      const known =
+        defaultAppRulesFor('windows').find((r) => r.executableName.toLowerCase() === norm) ||
+        defaultAppRulesFor('macos').find((r) => r.executableName.toLowerCase() === norm);
+      child.appRules.push({
         executableName: app,
-        displayName: known?.displayName || policy.appDisplayNames?.[norm] || app,
+        displayName: known?.displayName || rememberedLabel || app,
         category: newCategory,
         ...(known?.dailyLimitSeconds ? { dailyLimitSeconds: known.dailyLimitSeconds } : {}),
         ...(known?.isBlockedAlways ? { isBlockedAlways: known.isBlockedAlways } : {})
       });
     }
-    this.updatePolicy(policy);
+    this.persistChild(child);
 
     if (oldCategory === newCategory) {
-      return policy;
+      return child;
     }
 
-    // Re-label historical activity logs for this app.
+    // Re-label historical activity logs for all currently linked devices.
     try {
-      this.db.prepare(
+      const stmt = this.db.prepare(
         'UPDATE app_activity_logs SET category = ? WHERE device_id = ? AND LOWER(app) = ?;'
-      ).run(newCategory, deviceId, norm);
+      );
+      for (const devId of linkedDeviceIds) {
+        stmt.run(newCategory, devId, norm);
+      }
     } catch (err) {
       console.error('Failed to re-label activity logs during category reassign:', err);
     }
 
-    // Move this app's seconds between category buckets in every daily summary.
-    for (const [key, usage] of this.dailyUsage) {
-      if (usage.deviceId !== deviceId) continue;
+    // Re-bucket this app's seconds in the child's daily summaries.
+    for (const usage of this.childDailyUsage.values()) {
+      if (usage.childId !== childId) continue;
+      const secs = usage.appSeconds[norm] || 0;
+      if (secs <= 0) continue;
+      usage.categorySeconds[oldCategory] = Math.max(0, (usage.categorySeconds[oldCategory] || 0) - secs);
+      usage.categorySeconds[newCategory] = (usage.categorySeconds[newCategory] || 0) + secs;
+      this.persistChildDailyUsage(usage);
+    }
+
+    // Re-bucket this app's seconds in each linked device's daily summaries.
+    for (const usage of this.dailyUsage.values()) {
+      if (!linkedDeviceIds.has(usage.deviceId)) continue;
       const secs = usage.appSeconds[norm] || 0;
       if (secs <= 0) continue;
       usage.categorySeconds[oldCategory] = Math.max(0, (usage.categorySeconds[oldCategory] || 0) - secs);
@@ -812,37 +1569,21 @@ export class WatchtowerStore {
       this.persistDailyUsage(usage);
     }
 
-    // Reflect on the live session if this app is currently foreground.
-    const session = this.activeSessions.get(deviceId);
-    if (session && (session.currentApp || '').trim().toLowerCase() === norm) {
-      session.category = newCategory;
+    // Reflect on live sessions of linked devices running this app.
+    for (const devId of linkedDeviceIds) {
+      const session = this.activeSessions.get(devId);
+      if (session && (session.currentApp || '').trim().toLowerCase() === norm) {
+        session.category = newCategory;
+      }
     }
 
-    return policy;
+    return child;
   }
 
-  // Adjust TODAY's screen time only, via the per-day bonus (which may go
-  // negative to remove time for the day). This never changes the configured
-  // base daily limit and resets with the day.
-  public adjustTime(deviceId: string, deltaSeconds: number): DevicePolicy {
-    const policy = this.getPolicy(deviceId);
-    this.rolloverBonus(policy, this.localTodayForDevice(deviceId));
-    policy.bonusSecondsToday = (policy.bonusSecondsToday || 0) + deltaSeconds;
-    this.updatePolicy(policy);
-    return policy;
-  }
-
-  public setEmergencyLock(deviceId: string, locked: boolean): DevicePolicy {
-    const policy = this.getPolicy(deviceId);
-    policy.emergencyLock = locked;
-    this.updatePolicy(policy);
-    return policy;
-  }
-
-  // Permanently remove a device and all of its stored data.
+  // Permanently remove a device and all of its per-device stored data.
+  // Any usage already recorded on its child stays with the child.
   public deleteDevice(deviceId: string): void {
-    // In-memory state
-    this.policies.delete(deviceId);
+    this.devices.delete(deviceId);
     this.activeSessions.delete(deviceId);
     this.lastActivityMap.delete(deviceId);
     for (const key of [...this.dailyUsage.keys()]) {
@@ -852,8 +1593,8 @@ export class WatchtowerStore {
     }
     this.telemetryLogs = this.telemetryLogs.filter((e) => e.deviceId !== deviceId);
 
-    // Persistent state
     try {
+      this.db.prepare('DELETE FROM devices WHERE device_id = ?;').run(deviceId);
       this.db.prepare('DELETE FROM policies WHERE device_id = ?;').run(deviceId);
       this.db.prepare('DELETE FROM daily_usage WHERE device_id = ?;').run(deviceId);
       this.db.prepare('DELETE FROM app_activity_logs WHERE device_id = ?;').run(deviceId);
@@ -902,18 +1643,18 @@ export class WatchtowerStore {
       params.push(limit);
 
       const rows = this.db.prepare(query).all(...params) as Array<{ data: string }>;
-      return rows.map(r => JSON.parse(r.data));
+      return rows.map((r) => JSON.parse(r.data));
     } catch (err) {
       console.error('Error fetching telemetry from SQLite:', err);
       let list = this.telemetryLogs;
       if (deviceId) {
-        list = list.filter(e => e.deviceId === deviceId);
+        list = list.filter((e) => e.deviceId === deviceId);
       }
       if (date) {
-        list = list.filter(e => e.timestamp.startsWith(date));
+        list = list.filter((e) => e.timestamp.startsWith(date));
       }
       if (type) {
-        list = list.filter(e => e.type === type);
+        list = list.filter((e) => e.type === type);
       }
       return list.slice(-limit).reverse();
     }
@@ -938,31 +1679,28 @@ export class WatchtowerStore {
     session.isLatest = isLatest;
   }
 
-  public getAllDevices(): Array<{
-    deviceId: string;
-    session?: ActiveSession;
-    policy: DevicePolicy;
-    usageToday: DailyUsageSummary;
-  }> {
-    const list: Array<{
-      deviceId: string;
-      session?: ActiveSession;
-      policy: DevicePolicy;
-      usageToday: DailyUsageSummary;
-    }> = [];
+  public getDeviceSummary(deviceId: string): DeviceSummary {
+    const { device } = this.ensureDevice(deviceId);
+    return {
+      deviceId,
+      childId: device.childId,
+      manualLock: device.manualLock,
+      platform: device.platform,
+      ...(device.appDisplayNames ? { appDisplayNames: device.appDisplayNames } : {}),
+      session: this.activeSessions.get(deviceId),
+      usageToday: this.getDailyUsage(deviceId, this.localTodayForDevice(deviceId))
+    };
+  }
 
+  public getAllDevices(): DeviceSummary[] {
+    const list: DeviceSummary[] = [];
     const deviceIds = new Set<string>([
-      ...this.policies.keys(),
+      ...this.devices.keys(),
       ...this.activeSessions.keys()
     ]);
 
     for (const deviceId of deviceIds) {
-      list.push({
-        deviceId,
-        session: this.activeSessions.get(deviceId),
-        policy: this.getPolicy(deviceId),
-        usageToday: this.getDailyUsage(deviceId, this.localTodayForDevice(deviceId))
-      });
+      list.push(this.getDeviceSummary(deviceId));
     }
 
     return list;
@@ -1146,16 +1884,12 @@ export class WatchtowerStore {
   }
 
   // ---- Short-lived, single-use WebSocket tickets (H3) ----
-  // The dashboard exchanges its Bearer token for a ticket, then connects the
-  // WebSocket with ?ticket=... . Tickets expire in seconds and are single-use,
-  // so a token never rides in a URL and a leaked ticket is useless on replay.
   private wsTickets: Map<string, number> = new Map();
   private static readonly WS_TICKET_TTL_MS = 30_000;
 
   public createWsTicket(): string {
     const ticket = crypto.randomBytes(24).toString('base64url');
     this.wsTickets.set(ticket, Date.now() + WatchtowerStore.WS_TICKET_TTL_MS);
-    // Opportunistic cleanup of expired tickets.
     if (this.wsTickets.size > 100) {
       const now = Date.now();
       for (const [t, exp] of this.wsTickets) {
@@ -1177,4 +1911,3 @@ export class WatchtowerStore {
     this.db.close();
   }
 }
-

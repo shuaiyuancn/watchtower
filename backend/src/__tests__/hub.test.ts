@@ -5,10 +5,14 @@ import path from 'path';
 import os from 'os';
 import type { WebSocket } from 'ws';
 
-vi.mock('../notify/slack.js', () => ({
-  notifySlack: vi.fn(),
-  slackEnabled: () => true
-}));
+vi.mock('../notify/slack.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../notify/slack.js')>();
+  return {
+    ...actual,
+    notifySlack: vi.fn(),
+    slackEnabled: () => true
+  };
+});
 vi.mock('../release/latest.js', () => ({
   getLatestBinaryHash: vi.fn(async () => null),
   compareToLatest: vi.fn(() => null)
@@ -119,7 +123,7 @@ describe('WebSocketHub', () => {
     it('leaves a Windows client that sends no platform as windows', () => {
       const ws = connect('win-pc');
       ws.receive({ type: 'HEARTBEAT', currentApp: 'chrome.exe', elapsedActiveDeltaSeconds: 3 });
-      expect(store.getPolicy('win-pc').platform).toBe('windows');
+      expect(store.getDevice('win-pc')?.platform).toBe('windows');
       expect(ws.sent.some((m) => m.type === 'HEARTBEAT_ACK')).toBe(true);
     });
 
@@ -127,7 +131,7 @@ describe('WebSocketHub', () => {
       const ws = connect('hb-mac');
       ws.receive({ type: 'HEARTBEAT', currentApp: 'com.apple.Safari', platform: 'linux', elapsedActiveDeltaSeconds: 3 });
       expect(ws.sent.filter((m) => m.type === 'HEARTBEAT_ACK')).toHaveLength(1);
-      expect(store.getPolicy('hb-mac').platform).toBe('windows');
+      expect(store.getDevice('hb-mac')?.platform).toBe('windows');
 
       ws.receive({
         type: 'HEARTBEAT',
@@ -136,7 +140,7 @@ describe('WebSocketHub', () => {
         platform: 'macos',
         elapsedActiveDeltaSeconds: 3
       });
-      expect(store.getPolicy('hb-mac').platform).toBe('macos');
+      expect(store.getDevice('hb-mac')?.platform).toBe('macos');
       expect(store.getActiveSession('hb-mac')?.appDisplayName).toBe('Safari');
       expect(store.getActiveSession('hb-mac')?.category).toBe('Browsers');
     });
@@ -167,6 +171,156 @@ describe('WebSocketHub', () => {
       expect(pc).toContain('kid-pc');
       expect(pc).toContain('within ~30m');
       vi.mocked(compareToLatest).mockReturnValue(null);
+    });
+  });
+
+  describe('child entity alerts and locking', () => {
+    const newUnlinkedAlerts = () =>
+      slack.mock.calls.filter(([text]) => text.includes('New unlinked device'));
+
+    it('raises one alert on the first connection of a new unlinked device, and not on reconnect or restart', () => {
+      connect('mystery-laptop');
+      expect(newUnlinkedAlerts()).toHaveLength(1);
+      expect(newUnlinkedAlerts()[0][0]).toContain('mystery-laptop');
+
+      // Reconnecting the same device does not raise another alert.
+      connect('mystery-laptop');
+      expect(newUnlinkedAlerts()).toHaveLength(1);
+
+      // Reopening the store and reconnecting does not raise another alert either.
+      store.close();
+      store = new WatchtowerStore(tempDir);
+      hub = new WebSocketHub(store);
+      connect('mystery-laptop');
+      expect(newUnlinkedAlerts()).toHaveLength(1);
+    });
+
+    it('does not raise an unlinked alert when an already-linked device connects', () => {
+      const child = store.createChild({ name: 'Leo', timeZone: 'UTC' });
+      store.linkDeviceToChild('known-pc', child.id);
+      connect('known-pc');
+      expect(newUnlinkedAlerts()).toHaveLength(0);
+    });
+
+    it('names the child in LOCK_FAILED alerts while keeping debounce per device', () => {
+      const child = store.createChild({ name: 'Maya', timeZone: 'UTC' });
+      store.linkDeviceToChild('maya-mac', child.id);
+      const ws = connect('maya-mac', 'macos');
+
+      ws.receive({ type: 'LOCK_FAILED', reason: 'still unlocked' });
+      expect(lockFailedAlerts()).toHaveLength(1);
+      expect(lockFailedAlerts()[0][0]).toContain('maya-mac');
+      expect(lockFailedAlerts()[0][0]).toContain('Maya');
+    });
+
+    it('locks both linked devices and sends one per-child Slack alert when shared limit runs out', () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-11-18T12:00:00Z'));
+
+      const child = store.createChild({ name: 'Leo', timeZone: 'UTC' });
+      store.updateChildPolicy(child.id, { dailyGlobalLimitSeconds: 60 });
+      store.linkDeviceToChild('leo-pc', child.id);
+      store.linkDeviceToChild('leo-mac', child.id);
+
+      const pcWs = connect('leo-pc', 'windows');
+      const macWs = connect('leo-mac', 'macos');
+      slack.mockClear();
+
+      // PC uses 30s
+      pcWs.receive({ type: 'HEARTBEAT', currentApp: 'chrome.exe', elapsedActiveDeltaSeconds: 30 });
+      expect(pcWs.sent.at(-1).decision.shouldLogoffUser).toBe(false);
+
+      // Advance 40s (non-overlapping) and Mac uses 30s -> child hits 60s limit
+      vi.setSystemTime(new Date('2026-11-18T12:00:40Z'));
+      macWs.receive({ type: 'HEARTBEAT', currentApp: 'com.apple.Safari', elapsedActiveDeltaSeconds: 30 });
+      expect(macWs.sent.at(-1).decision.shouldLogoffUser).toBe(true);
+      expect(macWs.sent.at(-1).decision.reason).toBe('GLOBAL_LIMIT_EXHAUSTED');
+
+      // Sibling PC immediately receives a LOCK_NOW command
+      expect(pcWs.sent.some((m) => m.type === 'COMMAND' && m.command.action === 'LOCK_NOW')).toBe(true);
+
+      // PC's next heartbeat also returns GLOBAL_LIMIT_EXHAUSTED
+      vi.setSystemTime(new Date('2026-11-18T12:00:43Z'));
+      pcWs.receive({ type: 'HEARTBEAT', currentApp: 'chrome.exe', elapsedActiveDeltaSeconds: 3 });
+      expect(pcWs.sent.at(-1).decision.shouldLogoffUser).toBe(true);
+
+      // Only ONE daily-limit-reached Slack alert went out, naming the child (not two per-device alerts)
+      const limitAlerts = slack.mock.calls.filter(([text]) => text.includes('daily limit reached'));
+      expect(limitAlerts).toHaveLength(1);
+      expect(limitAlerts[0][0]).toContain('Leo');
+    });
+
+    it('does not flap kill alerts when two devices of one child alternate between a blocked app and idle', () => {
+      const child = store.createChild({ name: 'Leo', timeZone: 'UTC' });
+      store.updateChildPolicy(child.id, {
+        appRules: [{ executableName: 'BlockedGame.exe', displayName: 'Blocked Game', category: 'Games', isBlockedAlways: true }]
+      });
+      store.linkDeviceToChild('dev-a', child.id);
+      store.linkDeviceToChild('dev-b', child.id);
+
+      const wsA = connect('dev-a', 'windows');
+      const wsB = connect('dev-b', 'windows');
+      slack.mockClear();
+
+      // Alternating heartbeats: dev-a on blocked app, dev-b idle on desktop
+      for (let i = 0; i < 4; i++) {
+        wsA.receive({ type: 'HEARTBEAT', currentApp: 'BlockedGame.exe', isIdle: false, elapsedActiveDeltaSeconds: 3 });
+        wsB.receive({ type: 'HEARTBEAT', currentApp: 'explorer.exe', isIdle: true, elapsedActiveDeltaSeconds: 0 });
+      }
+
+      const killAlerts = slack.mock.calls.filter(([text]) => text.includes('terminating'));
+      expect(killAlerts).toHaveLength(1);
+      expect(killAlerts[0][0]).toContain('Leo');
+      expect(killAlerts[0][0]).toContain('dev-a');
+    });
+
+    it('does not reset child lock state when a manually-locked sibling sends heartbeats while child is at global limit', () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-11-18T12:00:00Z'));
+
+      const child = store.createChild({ name: 'Leo', timeZone: 'UTC' });
+      store.updateChildPolicy(child.id, { dailyGlobalLimitSeconds: 30 });
+      store.linkDeviceToChild('dev-a', child.id);
+      store.linkDeviceToChild('dev-b', child.id);
+      store.setDeviceManualLock('dev-a', true);
+
+      const wsA = connect('dev-a', 'windows');
+      const wsB = connect('dev-b', 'windows');
+      slack.mockClear();
+      wsA.sent = [];
+      wsB.sent = [];
+
+      // dev-b exhausts the child's 30s global limit
+      wsB.receive({ type: 'HEARTBEAT', currentApp: 'chrome.exe', elapsedActiveDeltaSeconds: 30 });
+      expect(wsB.sent.at(-1).decision.reason).toBe('GLOBAL_LIMIT_EXHAUSTED');
+
+      // Alternating heartbeats from manually-locked dev-a and limit-exhausted dev-b
+      for (let i = 1; i <= 3; i++) {
+        vi.setSystemTime(new Date(`2026-11-18T12:00:0${i * 3}Z`));
+        wsA.receive({ type: 'HEARTBEAT', currentApp: 'chrome.exe', elapsedActiveDeltaSeconds: 3 });
+        expect(wsA.sent.at(-1).decision.reason).toBe('MANUAL_LOCK');
+        wsB.receive({ type: 'HEARTBEAT', currentApp: 'chrome.exe', elapsedActiveDeltaSeconds: 3 });
+        expect(wsB.sent.at(-1).decision.reason).toBe('GLOBAL_LIMIT_EXHAUSTED');
+      }
+
+      // Only ONE child daily-limit alert went out, and LOCK_NOW went to sibling dev-a only ONCE
+      const limitAlerts = slack.mock.calls.filter(([text]) => text.includes('daily limit reached'));
+      expect(limitAlerts).toHaveLength(1);
+      const lockNowToA = wsA.sent.filter((m) => m.type === 'COMMAND' && m.command.action === 'LOCK_NOW');
+      expect(lockNowToA).toHaveLength(1);
+    });
+
+    it('escapes <, > and & in child names before sending Slack alerts', () => {
+      const child = store.createChild({ name: 'Leo & <!channel>', timeZone: 'UTC' });
+      store.linkDeviceToChild('esc-mac', child.id);
+      const ws = connect('esc-mac', 'macos');
+      slack.mockClear();
+
+      ws.receive({ type: 'LOCK_FAILED', reason: 'still unlocked' });
+      expect(lockFailedAlerts()).toHaveLength(1);
+      const text = lockFailedAlerts()[0][0];
+      expect(text).toContain('Leo &amp; &lt;!channel&gt;');
+      expect(text).not.toContain('<!channel>');
     });
   });
 });

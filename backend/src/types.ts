@@ -46,17 +46,43 @@ export interface BedtimeSchedule extends BedtimeWindow {
   byWeekday?: (BedtimeWindow | null)[] | null;
 }
 
-export interface DevicePolicy {
-  deviceId: string;
+export interface ChildPolicy {
   dailyGlobalLimitSeconds: number; // Default max total screen time across all apps (e.g. 14400 for 4 hours)
-  dailyLimitsByWeekday?: (number | null)[]; // Optional per-weekday limits (7 entries, 0=Sunday); null = use default
+  dailyLimitsByWeekday?: (number | null)[] | null; // Optional per-weekday limits (7 entries, 0=Sunday); null = use default
   warningThresholdSeconds: number; // 300 for 5 minutes
-  emergencyLock: boolean; // Parent toggles instant lock
+  emergencyLock: boolean; // Parent toggles instant lock for all of the child's devices
   bonusSecondsToday: number; // Today-only adjustment (may be negative); resets daily, never changes the base limit
-  bonusDate?: string; // device-local YYYY-MM-DD that bonusSecondsToday belongs to; any other day reads as 0
+  bonusDate?: string; // child-local YYYY-MM-DD that bonusSecondsToday belongs to; any other day reads as 0
   bedtime: BedtimeSchedule;
   categoryLimits: CategoryLimit[];
   appRules: AppRule[];
+}
+
+export interface Child extends ChildPolicy {
+  id: string;
+  name: string;
+  timeZone: string; // IANA name (e.g. "America/Los_Angeles") or fixed offset ("UTC", "UTC+08:00")
+  // True when the time zone has not been explicitly chosen by the parent or
+  // inferred from a device yet; cleared on first device offset or parent edit.
+  timeZoneAuto?: boolean;
+}
+
+export interface DeviceRecord {
+  deviceId: string;
+  childId: string | null; // null when unlinked
+  manualLock: boolean; // Per-device manual lock (independent of the child's emergencyLock)
+  platform: Platform; // Device-reported OS family; server-owned
+  appDisplayNames?: Record<string, string>; // Lowercased app identifier -> display name; server-owned
+  lastUtcOffsetMinutes?: number; // Last reported device offset from UTC in minutes
+}
+
+/**
+ * Wire-level policy snapshot pushed to clients in SYNC_POLICY and used for
+ * legacy database migration. Policies now live on Child, while platform and
+ * appDisplayNames live on DeviceRecord.
+ */
+export interface DevicePolicy extends ChildPolicy {
+  deviceId: string;
   // Device-reported platform. Optional in the type because policies stored
   // before macOS support lack it; the store fills in 'windows' on load and
   // on creation, so policies it returns always carry it. Server-owned: the
@@ -85,12 +111,35 @@ export interface ActiveSession {
   isLatest?: boolean | null; // whether binaryHash matches the latest release (null = unknown)
 }
 
-export interface DailyUsageSummary {
+export interface UsageSummary {
   date: string; // YYYY-MM-DD
-  deviceId: string;
   totalActiveSeconds: number;
   categorySeconds: Record<AppCategory, number>;
   appSeconds: Record<string, number>; // lowercased app identifier -> seconds
+}
+
+export interface DailyUsageSummary extends UsageSummary {
+  deviceId: string;
+}
+
+export interface ChildDailyUsageSummary extends UsageSummary {
+  childId: string;
+}
+
+export interface DeviceSummary {
+  deviceId: string;
+  childId: string | null;
+  manualLock: boolean;
+  platform: Platform;
+  appDisplayNames?: Record<string, string>;
+  session?: ActiveSession;
+  usageToday: DailyUsageSummary;
+}
+
+export interface ChildSummary {
+  child: Child;
+  usageToday: ChildDailyUsageSummary;
+  devices: DeviceSummary[];
 }
 
 export interface ClientHeartbeatPayload {

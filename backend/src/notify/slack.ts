@@ -15,6 +15,11 @@ export function slackEnabled(): boolean {
   return Boolean(WEBHOOK());
 }
 
+/** Escape Slack mrkdwn control characters in user-supplied labels (e.g. child names). */
+export function escapeSlackText(s: string): string {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
 export function notifySlack(text: string): void {
   const url = WEBHOOK();
   if (!url) return;

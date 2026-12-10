@@ -421,4 +421,38 @@ describe('Platform and app identifiers', () => {
     expect(evaluateEnforcement({ ...macPolicy, platform: 'windows', bedtime }, usage(), 'chrome.exe', night).warningMessage)
       .toBe('Bedtime curfew is active. PC is locked.');
   });
+
+  it('returns manual-lock-only decisions for unlinked devices (policy === null)', () => {
+    const unlocked = evaluateEnforcement(null, null, 'RobloxPlayerBeta.exe', new Date('2026-08-23T23:30:00Z'));
+    expect(unlocked.shouldLogoffUser).toBe(false);
+    expect(unlocked.shouldKillApp).toBe(false);
+    expect(unlocked.shouldWarn).toBe(false);
+
+    const locked = evaluateEnforcement(null, null, 'RobloxPlayerBeta.exe', new Date('2026-08-23T12:00:00Z'), {
+      manualLock: true,
+      platform: 'windows'
+    });
+    expect(locked.shouldLogoffUser).toBe(true);
+    expect(locked.shouldKillApp).toBe(false);
+    expect(locked.reason).toBe('MANUAL_LOCK');
+  });
+
+  it('locks a linked device via per-device manualLock even when child emergencyLock is off', () => {
+    const decision = evaluateEnforcement(macPolicy, usage(), 'com.apple.Safari', new Date('2026-08-23T12:00:00Z'), {
+      manualLock: true,
+      platform: 'macos'
+    });
+    expect(decision.shouldLogoffUser).toBe(true);
+    expect(decision.reason).toBe('MANUAL_LOCK');
+
+    const childLocked = evaluateEnforcement(
+      { ...macPolicy, emergencyLock: true },
+      usage(),
+      'com.apple.Safari',
+      new Date('2026-08-23T12:00:00Z'),
+      { manualLock: false, platform: 'macos' }
+    );
+    expect(childLocked.shouldLogoffUser).toBe(true);
+    expect(childLocked.reason).toBe('EMERGENCY_LOCK');
+  });
 });

@@ -1,9 +1,10 @@
-import { FastifyInstance, FastifyPluginAsync, FastifyRequest, FastifyReply } from 'fastify';
+import { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import { WatchtowerStore } from '../ledger/store.js';
 import { WebSocketHub } from '../ws/hub.js';
-import { DevicePolicy } from '../types.js';
-import { notifySlack } from '../notify/slack.js';
+import { ChildPolicy } from '../types.js';
+import { escapeSlackText, notifySlack } from '../notify/slack.js';
 import { normalizeBedtimeByWeekday } from '../ledger/rules.js';
+import { isValidTimeZone } from '../ledger/timezone.js';
 import {
   parseMacUser,
   parseEnrollKey,
@@ -106,14 +107,15 @@ export function registerApiRoutes(
     return '';
   }
 
-  // Hook to protect /api/devices/* routes. Device enrollment is exempt: it
-  // authenticates with the enrollment secret, not a dashboard session token.
-  // Match on the route pattern the router chose, never on the raw URL: the raw
-  // URL is still percent-encoded, so "/api/%64evices" would slip past a string
-  // check while the router still serves it as "/api/devices".
+  // Hook to protect /api/devices/* and /api/children/* routes. Decide from the
+  // matched route pattern (not req.raw.url, which is still percent-encoded).
+  // Device enrollment is exempt: it authenticates with the enrollment secret.
   server.addHook('preHandler', async (req: FastifyRequest, reply: FastifyReply) => {
-    const route = req.routeOptions.url || '';
-    if (route.startsWith('/api/devices') && route !== '/api/devices/enroll') {
+    const pattern = req.routeOptions.url || '';
+    const isProtected =
+      (pattern.startsWith('/api/devices') && pattern !== '/api/devices/enroll') ||
+      pattern.startsWith('/api/children');
+    if (isProtected) {
       const token = extractToken(req);
       if (!token || !store.verifySessionToken(token)) {
         return reply.code(401).send({ error: 'Unauthorized. Please unlock the dashboard with your password.' });
@@ -227,48 +229,115 @@ export function registerApiRoutes(
     return { success: true, token: newToken, message: 'Password successfully updated' };
   });
 
-  // Get all registered devices & summaries
-  server.get('/api/devices', async () => {
-    return { devices: store.getAllDevices() };
+  // ---- Children Endpoints ----
+
+  // List all children with their merged usage and linked devices
+  server.get('/api/children', async () => {
+    return { children: store.getAllChildren() };
   });
 
-  // Permanently remove a device and all its data.
-  server.delete<{ Params: { id: string } }>('/api/devices/:id', async (req) => {
-    wsHub.disconnectClient(req.params.id);
-    store.deleteDevice(req.params.id);
-    notifySlack(`🗑️ Watchtower device removed from dashboard: *${req.params.id}*.`);
-    return { success: true, deviceId: req.params.id };
+  // Create a new child
+  server.post<{ Body: { name?: string; timeZone?: string } }>('/api/children', async (req, reply) => {
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    if (!name || name.length > 100) {
+      return reply.code(400).send({ error: 'Child name is required (1-100 characters)' });
+    }
+    const rawTz = req.body?.timeZone;
+    if (rawTz !== undefined && rawTz !== '' && !isValidTimeZone(rawTz)) {
+      return reply.code(400).send({ error: 'Invalid timeZone' });
+    }
+
+    const child = store.createChild({ name, timeZone: rawTz });
+    wsHub.broadcastChildCreated(child);
+    notifySlack(`👶 Watchtower child created: *${escapeSlackText(child.name)}* (${child.timeZone}).`);
+    return reply.code(201).send({ success: true, child, summary: store.getChildSummary(child.id) });
   });
 
-  // Get specific device policy
-  server.get<{ Params: { id: string } }>('/api/devices/:id/policy', async (req) => {
-    const policy = store.getPolicy(req.params.id);
-    return { policy };
+  // Get a single child summary
+  server.get<{ Params: { id: string } }>('/api/children/:id', async (req, reply) => {
+    const summary = store.getChildSummary(req.params.id);
+    if (!summary) {
+      return reply.code(404).send({ error: 'Child not found' });
+    }
+    return summary;
   });
 
-  // Update device policy (quotas / bedtime). Authenticated by session token.
-  server.post<{ Params: { id: string }; Body: Partial<DevicePolicy> }>('/api/devices/:id/policy', async (req, reply) => {
-    const existing = store.getPolicy(req.params.id);
-    const updated: DevicePolicy = {
-      ...existing,
-      ...(req.body || {}),
-      deviceId: req.params.id,
-      // Reported by the device, not set by the dashboard.
-      platform: existing.platform,
-      appDisplayNames: existing.appDisplayNames
-    };
+  // Rename a child or change its time zone
+  server.patch<{ Params: { id: string }; Body: { name?: string; timeZone?: string } }>('/api/children/:id', async (req, reply) => {
+    const existing = store.getChild(req.params.id);
+    if (!existing) {
+      return reply.code(404).send({ error: 'Child not found' });
+    }
 
+    const patch: { name?: string; timeZone?: string } = {};
+    if (req.body?.name !== undefined) {
+      const name = typeof req.body.name === 'string' ? req.body.name.trim() : '';
+      if (!name || name.length > 100) {
+        return reply.code(400).send({ error: 'Child name must be 1-100 characters' });
+      }
+      patch.name = name;
+    }
+    if (req.body?.timeZone !== undefined) {
+      if (!isValidTimeZone(req.body.timeZone)) {
+        return reply.code(400).send({ error: 'Invalid timeZone' });
+      }
+      patch.timeZone = req.body.timeZone.trim();
+    }
+
+    const updated = store.updateChildMeta(req.params.id, patch);
+    wsHub.broadcastChildUpdate(updated);
+    notifySlack(`✏️ Watchtower child updated: *${escapeSlackText(updated.name)}* (${updated.timeZone}).`);
+    return { success: true, child: updated, summary: store.getChildSummary(updated.id) };
+  });
+
+  // Delete a child (refused while the child still has linked devices)
+  server.delete<{ Params: { id: string } }>('/api/children/:id', async (req, reply) => {
+    const existing = store.getChild(req.params.id);
+    const result = store.deleteChild(req.params.id);
+    if (!result.deleted) {
+      if (result.error === 'NOT_FOUND') {
+        return reply.code(404).send({ error: 'Child not found' });
+      }
+      return reply.code(409).send({
+        error: 'Cannot delete a child that still has linked devices. Unlink or move all devices first.'
+      });
+    }
+
+    wsHub.broadcastChildDeleted(req.params.id);
+    notifySlack(`🗑️ Watchtower child removed: *${escapeSlackText(existing?.name || req.params.id)}*.`);
+    return { success: true, childId: req.params.id };
+  });
+
+  // Update child policy (quotas / bedtime / app rules). Authenticated by session token.
+  server.post<{ Params: { id: string }; Body: Partial<ChildPolicy> }>('/api/children/:id/policy', async (req, reply) => {
+    const existing = store.getChild(req.params.id);
+    if (!existing) {
+      return reply.code(404).send({ error: 'Child not found' });
+    }
+
+    // Emergency lock changes only through its own endpoint.
+    const { emergencyLock: _ignoredEmergencyLock, ...patch } = (req.body || {}) as Partial<ChildPolicy>;
+    if (patch.dailyGlobalLimitSeconds !== undefined &&
+        (typeof patch.dailyGlobalLimitSeconds !== 'number' || !Number.isFinite(patch.dailyGlobalLimitSeconds) || patch.dailyGlobalLimitSeconds < 0)) {
+      return reply.code(400).send({ error: 'dailyGlobalLimitSeconds must be a non-negative number' });
+    }
+    if (patch.categoryLimits !== undefined && !Array.isArray(patch.categoryLimits)) {
+      return reply.code(400).send({ error: 'categoryLimits must be an array' });
+    }
+    if (patch.appRules !== undefined && !Array.isArray(patch.appRules)) {
+      return reply.code(400).send({ error: 'appRules must be an array' });
+    }
     // Per-weekday curfews come from the client as free-form JSON: keep only
     // well-formed windows, and drop the list entirely if it is not 7 entries.
-    if (updated.bedtime && updated.bedtime.byWeekday !== undefined) {
-      updated.bedtime = {
-        ...updated.bedtime,
-        byWeekday: normalizeBedtimeByWeekday(updated.bedtime.byWeekday)
+    if (patch.bedtime && patch.bedtime.byWeekday !== undefined) {
+      patch.bedtime = {
+        ...patch.bedtime,
+        byWeekday: normalizeBedtimeByWeekday(patch.bedtime.byWeekday)
       };
     }
 
-    store.updatePolicy(updated);
-    wsHub.broadcastPolicyUpdate(updated);
+    const updated = store.updateChildPolicy(req.params.id, patch);
+    wsHub.broadcastChildUpdate(updated);
 
     const limitMin = Math.round((updated.dailyGlobalLimitSeconds || 0) / 60);
     const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
@@ -278,15 +347,19 @@ export function registerApiRoutes(
     const bedtime = updated.bedtime?.enabled
       ? `, bedtime ${String(updated.bedtime.startHour).padStart(2, '0')}:${String(updated.bedtime.startMinute).padStart(2, '0')}–${String(updated.bedtime.endHour).padStart(2, '0')}:${String(updated.bedtime.endMinute).padStart(2, '0')}${customDays.length ? `, custom on ${customDays.join('/')}` : ''}`
       : '';
-    notifySlack(`⚙️ Watchtower quotas updated for *${req.params.id}* (daily limit ${limitMin}m${bedtime}).`);
+    notifySlack(`⚙️ Watchtower quotas updated for *${escapeSlackText(updated.name)}* (daily limit ${limitMin}m${bedtime}).`);
 
-    return { success: true, policy: updated };
+    return { success: true, child: updated };
   });
 
-  // Add or remove screen time for TODAY ONLY (extraMinutes may be negative).
-  // Adjusts today's bonus; never changes the configured base limit. No password.
-  server.post<{ Params: { id: string }; Body: { extraMinutes: number } }>('/api/devices/:id/grant-time', async (req, reply) => {
-    const { extraMinutes } = req.body;
+  // Add or remove screen time for a child for TODAY ONLY (extraMinutes may be negative).
+  server.post<{ Params: { id: string }; Body: { extraMinutes: number } }>('/api/children/:id/grant-time', async (req, reply) => {
+    const existing = store.getChild(req.params.id);
+    if (!existing) {
+      return reply.code(404).send({ error: 'Child not found' });
+    }
+
+    const { extraMinutes } = req.body || {};
     if (typeof extraMinutes !== 'number' || !Number.isFinite(extraMinutes) || extraMinutes === 0) {
       return reply.code(400).send({ error: 'extraMinutes must be a non-zero number' });
     }
@@ -295,42 +368,177 @@ export function registerApiRoutes(
     }
 
     const extraSeconds = Math.round(extraMinutes * 60);
-    const policy = store.adjustTime(req.params.id, extraSeconds);
+    const child = store.adjustChildTime(req.params.id, extraSeconds);
 
     // Only push a client toast/credit when adding time.
     if (extraMinutes > 0) {
-      wsHub.sendCommandToClient(req.params.id, {
+      wsHub.sendCommandToChildDevices(child.id, {
         action: 'GRANT_TIME',
         extraSeconds,
         message: `Parent granted you +${extraMinutes} extra minutes of screen time!`
       });
     }
 
-    wsHub.broadcastPolicyUpdate(policy);
-    const bonusMin = Math.round((policy.bonusSecondsToday || 0) / 60);
+    wsHub.broadcastChildUpdate(child);
+    const bonusMin = Math.round((child.bonusSecondsToday || 0) / 60);
+    const safeName = escapeSlackText(child.name);
     notifySlack(
       extraMinutes > 0
-        ? `➕ Watchtower added +${extraMinutes}m to *${req.params.id}* today (today's adjustment: ${bonusMin >= 0 ? '+' : ''}${bonusMin}m).`
-        : `➖ Watchtower removed ${Math.abs(extraMinutes)}m from *${req.params.id}* today (today's adjustment: ${bonusMin >= 0 ? '+' : ''}${bonusMin}m).`
+        ? `➕ Watchtower added +${extraMinutes}m to *${safeName}* today (today's adjustment: ${bonusMin >= 0 ? '+' : ''}${bonusMin}m).`
+        : `➖ Watchtower removed ${Math.abs(extraMinutes)}m from *${safeName}* today (today's adjustment: ${bonusMin >= 0 ? '+' : ''}${bonusMin}m).`
     );
 
-    return { success: true, bonusSecondsToday: policy.bonusSecondsToday };
+    return { success: true, bonusSecondsToday: child.bonusSecondsToday, child };
   });
 
-  // Toggle emergency lock
-  server.post<{ Params: { id: string }; Body: { locked: boolean } }>('/api/devices/:id/emergency-lock', async (req, reply) => {
-    const { locked } = req.body;
-    const policy = store.setEmergencyLock(req.params.id, Boolean(locked));
+  // Toggle emergency lock for a child (locks or unlocks all linked devices)
+  server.post<{ Params: { id: string }; Body: { locked: boolean } }>('/api/children/:id/emergency-lock', async (req, reply) => {
+    const existing = store.getChild(req.params.id);
+    if (!existing) {
+      return reply.code(404).send({ error: 'Child not found' });
+    }
 
-    wsHub.sendCommandToClient(req.params.id, {
-      action: locked ? 'LOCK_NOW' : 'UNLOCK',
-      message: locked ? 'Screen time has been locked by your parent.' : 'Screen time unlocked.'
-    });
+    const locked = Boolean(req.body?.locked);
+    const child = store.setChildEmergencyLock(req.params.id, locked);
 
-    wsHub.broadcastPolicyUpdate(policy);
-    notifySlack(`${locked ? '🔒' : '🔓'} Watchtower emergency lock ${locked ? 'ENABLED' : 'disabled'} for *${req.params.id}*.`);
+    if (locked) {
+      wsHub.sendCommandToChildDevices(child.id, {
+        action: 'LOCK_NOW',
+        message: 'Screen time has been locked by your parent.'
+      });
+    } else {
+      // Do not unlock devices that still have their own per-device manual lock on.
+      wsHub.sendCommandToChildDevices(
+        child.id,
+        { action: 'UNLOCK', message: 'Screen time unlocked.' },
+        (d) => !d.manualLock
+      );
+    }
 
-    return { success: true, emergencyLock: policy.emergencyLock };
+    wsHub.broadcastChildUpdate(child);
+    notifySlack(`${locked ? '🔒' : '🔓'} Watchtower emergency lock ${locked ? 'ENABLED' : 'disabled'} for *${escapeSlackText(child.name)}*.`);
+
+    return { success: true, emergencyLock: child.emergencyLock, child };
+  });
+
+  // Reassign an app's category on a child's policy (re-labels linked history)
+  server.post<{ Params: { id: string }; Body: { app: string; category: string } }>('/api/children/:id/app-category', async (req, reply) => {
+    const existing = store.getChild(req.params.id);
+    if (!existing) {
+      return reply.code(404).send({ error: 'Child not found' });
+    }
+
+    const { app, category } = req.body || {};
+    if (typeof app !== 'string' || !app.trim() || app.length > 260) {
+      return reply.code(400).send({ error: 'app must be a non-empty string (max 260 chars)' });
+    }
+    if (typeof category !== 'string' || !WatchtowerStore.isValidCategory(category)) {
+      return reply.code(400).send({ error: 'category must be one of the valid app categories' });
+    }
+
+    const child = store.reassignChildAppCategory(req.params.id, app, category);
+    wsHub.broadcastChildUpdate(child);
+    notifySlack(`🏷️ Watchtower category for *${app}* set to *${category}* for *${escapeSlackText(child.name)}*.`);
+
+    return { success: true, app, category, child };
+  });
+
+  // Get multi-day merged usage history for a child
+  server.get<{ Params: { id: string }; Querystring: { days?: string } }>('/api/children/:id/history', async (req, reply) => {
+    const existing = store.getChild(req.params.id);
+    if (!existing) {
+      return reply.code(404).send({ error: 'Child not found' });
+    }
+    const rawDays = req.query.days !== undefined ? parseInt(req.query.days, 10) : 14;
+    const days = Number.isFinite(rawDays) ? Math.max(1, Math.min(90, rawDays)) : 14;
+    const history = store.getChildDailyHistory(req.params.id, days);
+    return { history };
+  });
+
+  // ---- Device Endpoints ----
+
+  // Get all registered devices & summaries
+  server.get('/api/devices', async () => {
+    return { devices: store.getAllDevices() };
+  });
+
+  // Permanently remove a device and all its per-device data.
+  server.delete<{ Params: { id: string } }>('/api/devices/:id', async (req) => {
+    wsHub.disconnectClient(req.params.id);
+    store.deleteDevice(req.params.id);
+    notifySlack(`🗑️ Watchtower device removed from dashboard: *${req.params.id}*.`);
+    return { success: true, deviceId: req.params.id };
+  });
+
+  // Link a device to a child, move it to another child, or unlink it (childId: null)
+  server.put<{ Params: { id: string }; Body: { childId?: string | null } }>('/api/devices/:id/child', async (req, reply) => {
+    if (!store.hasDevice(req.params.id)) {
+      return reply.code(404).send({ error: 'Device not found' });
+    }
+
+    const rawChildId = req.body?.childId;
+    const childId = typeof rawChildId === 'string' && rawChildId.trim() !== '' ? rawChildId.trim() : null;
+
+    if (childId !== null && !store.getChild(childId)) {
+      return reply.code(404).send({ error: 'Child not found' });
+    }
+
+    const prevChild = store.getChildForDevice(req.params.id);
+    const device = store.linkDeviceToChild(req.params.id, childId);
+    const newChild = childId ? store.getChild(childId) : undefined;
+
+    if (newChild?.emergencyLock) {
+      wsHub.sendCommandToClient(req.params.id, {
+        action: 'LOCK_NOW',
+        message: 'Screen time has been locked by your parent.'
+      });
+    } else if (!newChild && !device.manualLock) {
+      wsHub.sendCommandToClient(req.params.id, {
+        action: 'UNLOCK',
+        message: 'Device unlinked.'
+      });
+    }
+
+    wsHub.broadcastDeviceUpdate(req.params.id);
+
+    if (newChild && prevChild && prevChild.id !== newChild.id) {
+      notifySlack(`🔀 Device *${req.params.id}* moved from *${escapeSlackText(prevChild.name)}* to *${escapeSlackText(newChild.name)}*.`);
+    } else if (newChild) {
+      notifySlack(`🔗 Device *${req.params.id}* linked to *${escapeSlackText(newChild.name)}*.`);
+    } else {
+      notifySlack(`⛓️‍💥 Device *${req.params.id}* unlinked${prevChild ? ` from *${escapeSlackText(prevChild.name)}*` : ''}.`);
+    }
+
+    return { success: true, device: store.getDeviceSummary(req.params.id) };
+  });
+
+  // Toggle per-device manual lock (works on both linked and unlinked devices)
+  server.post<{ Params: { id: string }; Body: { locked: boolean } }>('/api/devices/:id/manual-lock', async (req, reply) => {
+    if (!store.hasDevice(req.params.id)) {
+      return reply.code(404).send({ error: 'Device not found' });
+    }
+
+    const locked = Boolean(req.body?.locked);
+    const device = store.setDeviceManualLock(req.params.id, locked);
+    const child = store.getChildForDevice(req.params.id);
+
+    if (locked) {
+      wsHub.sendCommandToClient(req.params.id, {
+        action: 'LOCK_NOW',
+        message: 'This device has been locked by your parent.'
+      });
+    } else if (!child?.emergencyLock) {
+      wsHub.sendCommandToClient(req.params.id, {
+        action: 'UNLOCK',
+        message: 'Device unlocked.'
+      });
+    }
+
+    wsHub.broadcastDeviceUpdate(req.params.id);
+    const ownerTag = child ? ` (${escapeSlackText(child.name)})` : ' (unlinked)';
+    notifySlack(`${locked ? '🔒' : '🔓'} Manual lock ${locked ? 'ENABLED' : 'disabled'} for *${req.params.id}*${ownerTag}.`);
+
+    return { success: true, manualLock: device.manualLock };
   });
 
   // Kill specific app remotely
@@ -345,26 +553,11 @@ export function registerApiRoutes(
       targetApp: executableName,
       message: `${executableName} closed by parent command.`
     });
-    notifySlack(`🗡️ Watchtower kill-app *${executableName}* sent to *${req.params.id}* (${sent ? 'delivered' : 'device offline'}).`);
+    const child = store.getChildForDevice(req.params.id);
+    const ownerTag = child ? ` (${escapeSlackText(child.name)})` : '';
+    notifySlack(`🗡️ Watchtower kill-app *${executableName}* sent to *${req.params.id}*${ownerTag} (${sent ? 'delivered' : 'device offline'}).`);
 
     return { success: sent };
-  });
-
-  // Reassign an app's category (persisted on the policy; re-labels history)
-  server.post<{ Params: { id: string }; Body: { app: string; category: string } }>('/api/devices/:id/app-category', async (req, reply) => {
-    const { app, category } = req.body || {};
-    if (typeof app !== 'string' || !app.trim() || app.length > 260) {
-      return reply.code(400).send({ error: 'app must be a non-empty string (max 260 chars)' });
-    }
-    if (typeof category !== 'string' || !WatchtowerStore.isValidCategory(category)) {
-      return reply.code(400).send({ error: 'category must be one of the valid app categories' });
-    }
-
-    const policy = store.reassignAppCategory(req.params.id, app, category);
-    wsHub.broadcastPolicyUpdate(policy);
-    notifySlack(`🏷️ Watchtower category for *${app}* set to *${category}* on *${req.params.id}*.`);
-
-    return { success: true, app, category };
   });
 
   // Get telemetry history (YouTube & IM)
@@ -378,7 +571,7 @@ export function registerApiRoutes(
 
   // Get chronological app activity timeline for a date
   server.get<{ Params: { id: string }; Querystring: { date?: string; limit?: string; hour?: string } }>('/api/devices/:id/timeline', async (req) => {
-    const date = req.query.date || new Date().toISOString().split('T')[0];
+    const date = req.query.date || store.localTodayForDevice(req.params.id);
     const limit = req.query.limit ? parseInt(req.query.limit, 10) : 1000;
     const hour = req.query.hour !== undefined ? parseInt(req.query.hour, 10) : undefined;
     const parsedHour = hour !== undefined && !isNaN(hour) ? hour : undefined;
@@ -388,7 +581,7 @@ export function registerApiRoutes(
 
   // Get 24-hour distribution breakdown for a date
   server.get<{ Params: { id: string }; Querystring: { date?: string } }>('/api/devices/:id/hourly', async (req) => {
-    const date = req.query.date || new Date().toISOString().split('T')[0];
+    const date = req.query.date || store.localTodayForDevice(req.params.id);
     const hourly = store.getHourlyBreakdown(req.params.id, date);
     return { hourly, date };
   });

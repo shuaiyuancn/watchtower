@@ -363,9 +363,16 @@ describe('Watchtower Authentication & Password Protection', () => {
     const { token } = JSON.parse(login.body);
     const auth = { authorization: `Bearer ${token}`, 'x-forwarded-for': '10.9.0.1' };
 
+    const created = await app.inject({
+      method: 'POST', url: '/api/children',
+      headers: auth, payload: { name: 'Leo', timeZone: 'UTC' }
+    });
+    expect(created.statusCode).toBe(201);
+    const childId = JSON.parse(created.body).child.id;
+
     // Add +60 min with NO password confirmation -> 200.
     const add = await app.inject({
-      method: 'POST', url: '/api/devices/PC-1/grant-time',
+      method: 'POST', url: `/api/children/${childId}/grant-time`,
       headers: auth, payload: { extraMinutes: 60 }
     });
     expect(add.statusCode).toBe(200);
@@ -374,31 +381,32 @@ describe('Watchtower Authentication & Password Protection', () => {
     // Remove 120 min: today's adjustment goes to -60m; the base daily limit is
     // NOT changed.
     const remove = await app.inject({
-      method: 'POST', url: '/api/devices/PC-1/grant-time',
+      method: 'POST', url: `/api/children/${childId}/grant-time`,
       headers: auth, payload: { extraMinutes: -120 }
     });
     expect(remove.statusCode).toBe(200);
     expect(JSON.parse(remove.body).bonusSecondsToday).toBe(-60 * 60);
 
     // Base daily limit is still the default.
-    const dev = await app.inject({ method: 'GET', url: '/api/devices', headers: auth });
-    const entry = JSON.parse(dev.body).devices.find((d: any) => d.deviceId === 'PC-1');
-    expect(entry.policy.dailyGlobalLimitSeconds).toBe(86400);
+    const childRes = await app.inject({ method: 'GET', url: `/api/children/${childId}`, headers: auth });
+    expect(JSON.parse(childRes.body).child.dailyGlobalLimitSeconds).toBe(86400);
 
     await app.close();
   }, 15000);
 
-  it('changes quotas and toggles lock/unlock with just a session token (no re-auth)', async () => {
+  it('changes child quotas, locks, and device links with just a session token (no re-auth) and removes old device policy endpoints', async () => {
     const { createServer } = await import('../server.js');
     process.env.DATA_DIR = tempDir;
-    const { app } = await createServer();
+    const { app, store: serverStore } = await createServer();
 
-    // Unauthenticated is still rejected.
-    const anon = await app.inject({
-      method: 'POST', url: '/api/devices/PC-2/policy',
-      payload: { dailyGlobalLimitSeconds: 3600 }
-    });
-    expect(anon.statusCode).toBe(401);
+    // Unauthenticated requests to /api/children and percent-encoded paths are rejected.
+    expect((await app.inject({ method: 'GET', url: '/api/children' })).statusCode).toBe(401);
+    expect((await app.inject({ method: 'GET', url: '/api/%63hildren' })).statusCode).toBe(401);
+    expect((await app.inject({ method: 'GET', url: '/api/%64evices' })).statusCode).toBe(401);
+    expect((await app.inject({
+      method: 'POST', url: '/api/children',
+      payload: { name: 'Leo' }
+    })).statusCode).toBe(401);
 
     const login = await app.inject({
       method: 'POST', url: '/api/auth/login',
@@ -408,41 +416,109 @@ describe('Watchtower Authentication & Password Protection', () => {
     const { token } = JSON.parse(login.body);
     const auth = { authorization: `Bearer ${token}` };
 
-    // Quota change with just the session token -> 200, no confirmPassword needed.
+    // Create a child
+    const created = await app.inject({
+      method: 'POST', url: '/api/children',
+      headers: auth, payload: { name: 'Leo', timeZone: 'America/Los_Angeles' }
+    });
+    expect(created.statusCode).toBe(201);
+    const childId = JSON.parse(created.body).child.id;
+
+    // Removed per-device policy endpoints return 404.
+    expect((await app.inject({ method: 'POST', url: '/api/devices/PC-2/policy', headers: auth, payload: { dailyGlobalLimitSeconds: 3600 } })).statusCode).toBe(404);
+    expect((await app.inject({ method: 'GET', url: '/api/devices/PC-2/policy', headers: auth })).statusCode).toBe(404);
+    expect((await app.inject({ method: 'POST', url: '/api/devices/PC-2/grant-time', headers: auth, payload: { extraMinutes: 15 } })).statusCode).toBe(404);
+    expect((await app.inject({ method: 'POST', url: '/api/devices/PC-2/emergency-lock', headers: auth, payload: { locked: true } })).statusCode).toBe(404);
+    expect((await app.inject({ method: 'POST', url: '/api/devices/PC-2/app-category', headers: auth, payload: { app: 'chrome.exe', category: 'Games' } })).statusCode).toBe(404);
+
+    // Unknown device IDs return 404 on link and manual-lock, and do not create a record.
+    expect((await app.inject({
+      method: 'PUT', url: '/api/devices/never-seen/child',
+      headers: auth, payload: { childId }
+    })).statusCode).toBe(404);
+    expect((await app.inject({
+      method: 'POST', url: '/api/devices/never-seen/manual-lock',
+      headers: auth, payload: { locked: true }
+    })).statusCode).toBe(404);
+    expect(serverStore.hasDevice('never-seen')).toBe(false);
+
+    // Quota change on child with just the session token -> 200, no confirmPassword needed.
+    // emergencyLock in the policy body is ignored (changes only via its own endpoint).
     const ok = await app.inject({
-      method: 'POST', url: '/api/devices/PC-2/policy',
-      headers: auth, payload: { dailyGlobalLimitSeconds: 3600 }
+      method: 'POST', url: `/api/children/${childId}/policy`,
+      headers: auth, payload: { dailyGlobalLimitSeconds: 3600, emergencyLock: true }
     });
     expect(ok.statusCode).toBe(200);
-    expect(JSON.parse(ok.body).policy.dailyGlobalLimitSeconds).toBe(3600);
-    expect(JSON.parse(ok.body).policy.platform).toBe('windows');
+    expect(JSON.parse(ok.body).child.dailyGlobalLimitSeconds).toBe(3600);
+    expect(JSON.parse(ok.body).child.emergencyLock).toBe(false);
 
-    // The platform and remembered display names are device-reported: a policy
-    // POST cannot change them.
-    const spoof = await app.inject({
-      method: 'POST', url: '/api/devices/PC-2/policy',
-      headers: auth, payload: { platform: 'macos', appDisplayNames: { 'x.exe': 'X' } }
+    // Register PC-2 as a known device, then link it to the child; deleting while linked returns 409.
+    serverStore.ensureDevice('PC-2');
+    const linkRes = await app.inject({
+      method: 'PUT', url: '/api/devices/PC-2/child',
+      headers: auth, payload: { childId }
     });
-    expect(spoof.statusCode).toBe(200);
-    expect(JSON.parse(spoof.body).policy.platform).toBe('windows');
-    expect(JSON.parse(spoof.body).policy.appDisplayNames).toBeUndefined();
-    const listed = await app.inject({ method: 'GET', url: '/api/devices', headers: auth });
-    const pc2 = JSON.parse(listed.body).devices.find((d: any) => d.deviceId === 'PC-2');
-    expect(pc2.policy.platform).toBe('windows');
+    expect(linkRes.statusCode).toBe(200);
+    expect(JSON.parse(linkRes.body).device.childId).toBe(childId);
 
-    // Lock and unlock, both without re-auth.
+    const delWhileLinked = await app.inject({
+      method: 'DELETE', url: `/api/children/${childId}`,
+      headers: auth
+    });
+    expect(delWhileLinked.statusCode).toBe(409);
+
+    // Child emergency lock and unlock, both without re-auth.
     const lock = await app.inject({
-      method: 'POST', url: '/api/devices/PC-2/emergency-lock',
+      method: 'POST', url: `/api/children/${childId}/emergency-lock`,
       headers: auth, payload: { locked: true }
     });
     expect(lock.statusCode).toBe(200);
+    expect(JSON.parse(lock.body).emergencyLock).toBe(true);
 
     const unlock = await app.inject({
-      method: 'POST', url: '/api/devices/PC-2/emergency-lock',
+      method: 'POST', url: `/api/children/${childId}/emergency-lock`,
       headers: auth, payload: { locked: false }
     });
     expect(unlock.statusCode).toBe(200);
     expect(JSON.parse(unlock.body).emergencyLock).toBe(false);
+
+    // Per-device manual lock without re-auth.
+    const manualLock = await app.inject({
+      method: 'POST', url: '/api/devices/PC-2/manual-lock',
+      headers: auth, payload: { locked: true }
+    });
+    expect(manualLock.statusCode).toBe(200);
+    expect(JSON.parse(manualLock.body).manualLock).toBe(true);
+
+    // History days parameter is clamped cleanly (1..90).
+    const historyRes = await app.inject({
+      method: 'GET', url: `/api/children/${childId}/history?days=9999`,
+      headers: auth
+    });
+    expect(historyRes.statusCode).toBe(200);
+
+    // Rename & change timeZone via PATCH.
+    const patchRes = await app.inject({
+      method: 'PATCH', url: `/api/children/${childId}`,
+      headers: auth, payload: { name: 'Leo Jr', timeZone: 'Asia/Tokyo' }
+    });
+    expect(patchRes.statusCode).toBe(200);
+    expect(JSON.parse(patchRes.body).child.name).toBe('Leo Jr');
+    expect(JSON.parse(patchRes.body).child.timeZone).toBe('Asia/Tokyo');
+
+    // Unlink device, then delete child succeeds.
+    const unlinkRes = await app.inject({
+      method: 'PUT', url: '/api/devices/PC-2/child',
+      headers: auth, payload: { childId: null }
+    });
+    expect(unlinkRes.statusCode).toBe(200);
+    expect(JSON.parse(unlinkRes.body).device.childId).toBeNull();
+
+    const delAfterUnlink = await app.inject({
+      method: 'DELETE', url: `/api/children/${childId}`,
+      headers: auth
+    });
+    expect(delAfterUnlink.statusCode).toBe(200);
 
     await app.close();
   }, 15000);
