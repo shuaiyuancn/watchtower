@@ -35,3 +35,17 @@ The install and uninstall scripts are TypeScript template strings in `backend/sr
 The macOS bash scripts (`install.sh`, `uninstall.sh`, the helper and the removal script) are template strings in `backend/src/routes/macos-scripts.ts`, under the same rules: double backslashes, no backticks, and never bash's `${var}` form (write `$var` or `"$var"`). Request them from a test server and check each with `bash -n`; `backend/src/__tests__/macos-scripts.test.ts` does this.
 
 Any query value or header embedded in a script must be reduced to an allowlist of characters first, as `user` is. In bash, embedded values go inside single quotes.
+
+## Agent skills
+
+### Issue tracker
+
+Issues live in GitHub Issues on shuaiyuancn/watchtower, managed with `gh`. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+The five default triage labels, each named after its role. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
