@@ -198,6 +198,14 @@ describe('Watchtower Authentication & Password Protection', () => {
     const unauthRes = await app.inject({ method: 'GET', url: '/api/devices' });
     expect(unauthRes.statusCode).toBe(401);
 
+    // 1b. Percent-encoding the path must not get past the auth check.
+    for (const url of ['/api/%64evices', '/api/devices%2F', '/api/%64evices/abc/policy']) {
+      const encodedRes = await app.inject({ method: 'GET', url });
+      expect([401, 404]).toContain(encodedRes.statusCode);
+    }
+    const encodedList = await app.inject({ method: 'GET', url: '/api/%64evices' });
+    expect(encodedList.statusCode).toBe(401);
+
     // 2. Tokens in the query string are no longer accepted (H3).
     const goodLoginForToken = await app.inject({
       method: 'POST',

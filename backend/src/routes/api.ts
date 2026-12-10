@@ -108,9 +108,12 @@ export function registerApiRoutes(
 
   // Hook to protect /api/devices/* routes. Device enrollment is exempt: it
   // authenticates with the enrollment secret, not a dashboard session token.
+  // Match on the route pattern the router chose, never on the raw URL: the raw
+  // URL is still percent-encoded, so "/api/%64evices" would slip past a string
+  // check while the router still serves it as "/api/devices".
   server.addHook('preHandler', async (req: FastifyRequest, reply: FastifyReply) => {
-    const url = (req.raw.url || '').split('?')[0];
-    if (url.startsWith('/api/devices') && url !== '/api/devices/enroll') {
+    const route = req.routeOptions.url || '';
+    if (route.startsWith('/api/devices') && route !== '/api/devices/enroll') {
       const token = extractToken(req);
       if (!token || !store.verifySessionToken(token)) {
         return reply.code(401).send({ error: 'Unauthorized. Please unlock the dashboard with your password.' });
