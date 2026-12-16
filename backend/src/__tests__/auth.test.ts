@@ -593,6 +593,8 @@ describe('Watchtower Authentication & Password Protection', () => {
     expect(hardened.body).toContain('SystemDiagnosticsUpdateTask');
     // The SYSTEM updater checks for a new release every 30 minutes.
     expect(hardened.body).toContain('-RepetitionInterval (New-TimeSpan -Minutes 30)');
+    // ...and restores the binary when it is missing instead of hashing a file that is not there.
+    expect(hardened.body).toContain('if ((Test-Path $exe) -and ((Get-FileHash $exe');
 
     // SYSTEM watchdog: a long-running, SYSTEM-owned loop the Standard user cannot stop,
     // which relaunches the client (via the admin-owned user task) after it is killed.
