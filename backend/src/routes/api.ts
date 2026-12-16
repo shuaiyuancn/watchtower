@@ -810,7 +810,9 @@ try {
         if ($token -match '^[0-9a-fA-F]{64}$') { $expected = $token.ToLower(); break }
     }
     if (-not $expected) { return }
-    if ((Get-FileHash $exe -Algorithm SHA256).Hash.ToLower() -eq $expected) { return }
+    # A missing binary (deleted or quarantined) is restored, not skipped: hashing a
+    # missing file throws, which used to end the run and leave the client gone for good.
+    if ((Test-Path $exe) -and ((Get-FileHash $exe -Algorithm SHA256).Hash.ToLower() -eq $expected)) { return }
     $new = "$exe.new"
     Invoke-WebRequest -Uri $url -OutFile $new -UseBasicParsing
     if ((Get-FileHash $new -Algorithm SHA256).Hash.ToLower() -ne $expected) {
