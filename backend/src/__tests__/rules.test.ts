@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
+  buildScreenTimeStatus,
   evaluateEnforcement,
   isBedtimeActive,
   normalizeBedtimeByWeekday,
@@ -454,5 +455,278 @@ describe('Platform and app identifiers', () => {
     );
     expect(childLocked.shouldLogoffUser).toBe(true);
     expect(childLocked.reason).toBe('EMERGENCY_LOCK');
+  });
+});
+
+describe('buildScreenTimeStatus', () => {
+  const basePolicy: DevicePolicy = {
+    deviceId: 'test-pc',
+    dailyGlobalLimitSeconds: 14400, // 4 hours
+    warningThresholdSeconds: 300,
+    emergencyLock: false,
+    bonusSecondsToday: 0,
+    bedtime: {
+      enabled: true,
+      startHour: 21,
+      startMinute: 0,
+      endHour: 7,
+      endMinute: 0
+    },
+    categoryLimits: [],
+    appRules: []
+  };
+
+  const makeUsage = (over: Partial<DailyUsageSummary> = {}): DailyUsageSummary => ({
+    date: '2026-08-24',
+    deviceId: 'test-pc',
+    totalActiveSeconds: 0,
+    categorySeconds: {
+      Games: 0,
+      Browsers: 0,
+      Social: 0,
+      Media: 0,
+      Education: 0,
+      Productivity: 0,
+      System: 0,
+      Other: 0
+    },
+    appSeconds: {},
+    ...over
+  });
+
+  const allowDecision = { shouldKillApp: false, shouldLogoffUser: false, shouldWarn: false };
+
+  it('returns null limits when there is no effective limit (base <= 0 or base + bonus >= 86400)', () => {
+    const noon = new Date('2026-08-24T12:00:00Z'); // Monday
+    const unlimited = buildScreenTimeStatus(
+      { ...basePolicy, dailyGlobalLimitSeconds: 86400 },
+      makeUsage({ totalActiveSeconds: 1000 }),
+      allowDecision,
+      noon
+    );
+    expect(unlimited.limitSeconds).toBeNull();
+    expect(unlimited.remainingSeconds).toBeNull();
+
+    const zeroBase = buildScreenTimeStatus(
+      { ...basePolicy, dailyGlobalLimitSeconds: 0 },
+      makeUsage({ totalActiveSeconds: 1000 }),
+      allowDecision,
+      noon
+    );
+    expect(zeroBase.limitSeconds).toBeNull();
+    expect(zeroBase.remainingSeconds).toBeNull();
+
+    const bonusPushesOverDay = buildScreenTimeStatus(
+      { ...basePolicy, dailyGlobalLimitSeconds: 82800, bonusSecondsToday: 3600 },
+      makeUsage({ totalActiveSeconds: 1000 }),
+      allowDecision,
+      noon
+    );
+    expect(bonusPushesOverDay.limitSeconds).toBeNull();
+    expect(bonusPushesOverDay.remainingSeconds).toBeNull();
+  });
+
+  it('applies positive and negative bonuses and floors limitSeconds and remainingSeconds at 0', () => {
+    const noon = new Date('2026-08-24T12:00:00Z');
+    const plusBonus = buildScreenTimeStatus(
+      { ...basePolicy, dailyGlobalLimitSeconds: 7200, bonusSecondsToday: 1800 },
+      makeUsage({ totalActiveSeconds: 3000 }),
+      allowDecision,
+      noon
+    );
+    expect(plusBonus.limitSeconds).toBe(9000);
+    expect(plusBonus.remainingSeconds).toBe(6000);
+
+    const negBonusFloored = buildScreenTimeStatus(
+      { ...basePolicy, dailyGlobalLimitSeconds: 3600, bonusSecondsToday: -7200 },
+      makeUsage({ totalActiveSeconds: 100 }),
+      { ...allowDecision, shouldLogoffUser: true, reason: 'GLOBAL_LIMIT_EXHAUSTED' },
+      noon
+    );
+    expect(negBonusFloored.limitSeconds).toBe(0);
+    expect(negBonusFloored.remainingSeconds).toBe(0);
+    expect(negBonusFloored.lockReason).toBe('GLOBAL_LIMIT_EXHAUSTED');
+  });
+
+  it('uses the per-weekday base limit when configured', () => {
+    const sunday = new Date('2026-08-23T12:00:00Z');
+    const monday = new Date('2026-08-24T12:00:00Z');
+    const policy: DevicePolicy = {
+      ...basePolicy,
+      dailyGlobalLimitSeconds: 7200,
+      dailyLimitsByWeekday: [10800, null, null, null, null, null, 14400]
+    };
+
+    const sunStatus = buildScreenTimeStatus(policy, makeUsage({ totalActiveSeconds: 1800 }), allowDecision, sunday);
+    expect(sunStatus.limitSeconds).toBe(10800);
+    expect(sunStatus.remainingSeconds).toBe(9000);
+
+    const monStatus = buildScreenTimeStatus(policy, makeUsage({ totalActiveSeconds: 1800 }), allowDecision, monday);
+    expect(monStatus.limitSeconds).toBe(7200);
+    expect(monStatus.remainingSeconds).toBe(5400);
+  });
+
+  it('reports active overnight tail from yesterday and agrees with isBedtimeActive', () => {
+    const fridayEarly = new Date('2026-08-21T06:30:00Z'); // Friday 06:30 -> tail of Thursday 21:00-07:00
+    const policy: DevicePolicy = {
+      ...basePolicy,
+      bedtime: {
+        enabled: true,
+        startHour: 21, startMinute: 0, endHour: 7, endMinute: 0,
+        byWeekday: [
+          null, null, null, null,
+          { startHour: 20, startMinute: 30, endHour: 7, endMinute: 15 }, // Thursday
+          { startHour: 23, startMinute: 0, endHour: 9, endMinute: 0 },   // Friday
+          null
+        ]
+      }
+    };
+    const decision = evaluateEnforcement(policy, makeUsage(), 'chrome.exe', fridayEarly);
+    const status = buildScreenTimeStatus(policy, makeUsage(), decision, fridayEarly);
+    expect(isBedtimeActive(policy, fridayEarly)).toBe(true);
+    expect(status.curfew).toEqual({
+      start: '20:30',
+      end: '07:15',
+      active: true,
+      startsInDays: 0
+    });
+    expect(status.lockReason).toBe('BEDTIME_CURFEW');
+  });
+
+  it('finds next-day curfew when today same-day window has already passed', () => {
+    const wedEvening = new Date('2026-08-19T18:00:00Z'); // Wednesday 18:00
+    const policy: DevicePolicy = {
+      ...basePolicy,
+      bedtime: {
+        enabled: true,
+        startHour: 21, startMinute: 0, endHour: 7, endMinute: 0,
+        byWeekday: [
+          null, null, null,
+          { startHour: 13, startMinute: 0, endHour: 15, endMinute: 0 }, // Wednesday same-day
+          { startHour: 22, startMinute: 0, endHour: 6, endMinute: 30 }, // Thursday
+          null, null
+        ]
+      }
+    };
+    const status = buildScreenTimeStatus(policy, makeUsage(), allowDecision, wedEvening);
+    expect(isBedtimeActive(policy, wedEvening)).toBe(false);
+    expect(status.curfew).toEqual({
+      start: '22:00',
+      end: '06:30',
+      active: false,
+      startsInDays: 1
+    });
+  });
+
+  it('skips empty per-weekday windows and returns null when disabled or all empty', () => {
+    const empty = { startHour: 0, startMinute: 0, endHour: 0, endMinute: 0 };
+    const monEvening = new Date('2026-08-24T12:00:00Z'); // Monday
+
+    // Only Thursday has a non-empty curfew (3 days ahead from Monday).
+    const sparsePolicy: DevicePolicy = {
+      ...basePolicy,
+      bedtime: {
+        enabled: true,
+        startHour: 0, startMinute: 0, endHour: 0, endMinute: 0,
+        byWeekday: [
+          empty, empty, empty, empty,
+          { startHour: 21, startMinute: 30, endHour: 7, endMinute: 0 },
+          empty, empty
+        ]
+      }
+    };
+    const sparse = buildScreenTimeStatus(sparsePolicy, makeUsage(), allowDecision, monEvening);
+    expect(sparse.curfew).toEqual({
+      start: '21:30',
+      end: '07:00',
+      active: false,
+      startsInDays: 3
+    });
+
+    // Only Monday has a non-empty same-day window that already passed -> wraps to startsInDays: 7.
+    const weeklyOnce: DevicePolicy = {
+      ...basePolicy,
+      bedtime: {
+        enabled: true,
+        startHour: 0, startMinute: 0, endHour: 0, endMinute: 0,
+        byWeekday: [
+          empty,
+          { startHour: 8, startMinute: 0, endHour: 10, endMinute: 0 },
+          empty, empty, empty, empty, empty
+        ]
+      }
+    };
+    const wrapped = buildScreenTimeStatus(weeklyOnce, makeUsage(), allowDecision, monEvening);
+    expect(wrapped.curfew).toEqual({
+      start: '08:00',
+      end: '10:00',
+      active: false,
+      startsInDays: 7
+    });
+
+    // All empty windows -> null.
+    const allEmpty: DevicePolicy = {
+      ...basePolicy,
+      bedtime: { enabled: true, startHour: 0, startMinute: 0, endHour: 0, endMinute: 0 }
+    };
+    expect(buildScreenTimeStatus(allEmpty, makeUsage(), allowDecision, monEvening).curfew).toBeNull();
+
+    // Disabled -> null.
+    const disabled: DevicePolicy = {
+      ...basePolicy,
+      bedtime: { enabled: false, startHour: 21, startMinute: 0, endHour: 7, endMinute: 0 }
+    };
+    expect(buildScreenTimeStatus(disabled, makeUsage(), allowDecision, monEvening).curfew).toBeNull();
+  });
+
+  it('lists effective category limits including weekend-only rules', () => {
+    const friday = new Date('2026-08-21T15:00:00Z');
+    const saturday = new Date('2026-08-22T15:00:00Z');
+    const policy: DevicePolicy = {
+      ...basePolicy,
+      categoryLimits: [
+        { category: 'Games', dailyLimitSeconds: 7200, weekendOnly: true },
+        { category: 'Social', dailyLimitSeconds: 0, weekendOnly: true },
+        { category: 'Media', dailyLimitSeconds: 3600 },
+        { category: 'Education', dailyLimitSeconds: 0, weekendOnly: false } // no effect, omitted
+      ]
+    };
+    const usage = makeUsage({
+      categorySeconds: {
+        Games: 1800, Browsers: 0, Social: 0, Media: 4000,
+        Education: 0, Productivity: 0, System: 0, Other: 0
+      }
+    });
+
+    const friStatus = buildScreenTimeStatus(policy, usage, allowDecision, friday);
+    expect(friStatus.categories).toEqual([
+      { category: 'Games', limitSeconds: 7200, remainingSeconds: 5400, weekendOnly: true, blockedToday: true },
+      { category: 'Social', limitSeconds: null, remainingSeconds: null, weekendOnly: true, blockedToday: true },
+      { category: 'Media', limitSeconds: 3600, remainingSeconds: 0, weekendOnly: false, blockedToday: false }
+    ]);
+
+    const satStatus = buildScreenTimeStatus(policy, usage, allowDecision, saturday);
+    expect(satStatus.categories[0].blockedToday).toBe(false);
+    expect(satStatus.categories[1].blockedToday).toBe(false);
+  });
+
+  it('returns unlinked status with nulls and empty categories, preserving MANUAL_LOCK', () => {
+    const noon = new Date('2026-08-24T12:00:00Z');
+    const unlocked = buildScreenTimeStatus(null, null, allowDecision, noon);
+    expect(unlocked).toEqual({
+      linked: false,
+      lockReason: null,
+      limitSeconds: null,
+      remainingSeconds: null,
+      curfew: null,
+      categories: []
+    });
+
+    const lockedDecision = evaluateEnforcement(null, null, 'chrome.exe', noon, { manualLock: true });
+    const locked = buildScreenTimeStatus(null, null, lockedDecision, noon);
+    expect(locked.linked).toBe(false);
+    expect(locked.lockReason).toBe('MANUAL_LOCK');
+    expect(locked.limitSeconds).toBeNull();
+    expect(locked.categories).toEqual([]);
   });
 });

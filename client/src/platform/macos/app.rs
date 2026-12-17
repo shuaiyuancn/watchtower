@@ -2,16 +2,20 @@
 //!
 //! AppKit objects may only be touched on the process main thread, and
 //! `NSRunningApplication` values only refresh while the main run loop turns.
-//! `run_main_thread` starts the tokio client on its own thread and turns the
-//! main thread into a small event loop: wait up to LOOP_WAIT for an event,
-//! dispatch it, run queued jobs (quit an app, show a warning, lock), refresh
-//! the foreground app, expire the warning window. The client thread never
-//! touches AppKit; it posts jobs and reads the cached foreground app. The
-//! main thread never waits on the client thread, so neither can deadlock the
-//! other. When the client returns or panics, the process exits and launchd
-//! starts it again.
+//! `run_main_thread` starts the tokio client on its own thread, creates the
+//! menu bar status item, and turns the main thread into a small event loop:
+//! wait up to LOOP_WAIT for an event, dispatch it, and run `tick`. A repeating
+//! `NSTimer` registered in `NSRunLoopCommonModes` also calls `tick` every
+//! LOOP_WAIT seconds so jobs (lock, quit, warnings, tray updates), foreground
+//! refreshes, warning expiry, and client-exit checks keep running even while
+//! the child holds the menu bar menu open or holds a mouse button down.
+//! The client thread never touches AppKit; it posts jobs and reads the cached
+//! foreground app. The main thread never waits on the client thread, so
+//! neither can deadlock the other. When the client returns or panics, the
+//! process exits and launchd starts it again.
 #![allow(unused_unsafe)]
 
+use std::cell::RefCell;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
@@ -19,18 +23,26 @@ use std::time::{Duration, Instant};
 use tracing::{error, warn};
 
 use objc2::rc::{autoreleasepool, Retained};
-use objc2::{MainThreadMarker, MainThreadOnly};
+use objc2::runtime::NSObject;
+use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSEventMask, NSFont,
-    NSRunningApplication, NSScreen, NSTextField, NSWindow, NSWindowCollectionBehavior,
-    NSWindowStyleMask, NSWorkspace,
+    NSMenu, NSMenuItem, NSRunningApplication, NSScreen, NSStatusBar, NSStatusItem,
+    NSStatusItemBehavior, NSTextField, NSVariableStatusItemLength, NSWindow,
+    NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
 };
-use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{
+    NSDate, NSDefaultRunLoopMode, NSInteger, NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes,
+    NSSize, NSString, NSTimer,
+};
 
 use crate::platform::ForegroundApp;
+use crate::status::{build_tray_view, TrayView};
 use crate::types::{truncate_utf16, MAX_CURRENT_APP_LEN};
 
-/// Longest the main loop sleeps waiting for an event before running jobs.
+/// Longest the main loop sleeps waiting for an event before running jobs, and
+/// the interval of the common-modes timer that keeps `tick` running during
+/// modal menu tracking.
 const LOOP_WAIT_SECS: f64 = 0.2;
 /// How long a warning stays on screen.
 const WARNING_DURATION: Duration = Duration::from_secs(8);
@@ -50,6 +62,7 @@ static CLIENT_STATE: AtomicU8 = AtomicU8::new(CLIENT_RUNNING);
 enum Job {
     Quit { app_id: String, reply: mpsc::Sender<bool> },
     Warn { title: String, message: String },
+    UpdateTray(TrayView),
     Call(unsafe extern "C" fn()),
 }
 
@@ -57,6 +70,42 @@ static JOBS: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
 
 /// The foreground app as last read on the main thread.
 static FOREGROUND: Mutex<Option<ForegroundApp>> = Mutex::new(None);
+
+/// Last tray view sent to the main thread, used to skip redundant updates and
+/// to seed the menu bar if an update arrives before the main loop initializes.
+static LAST_TRAY_VIEW: Mutex<Option<TrayView>> = Mutex::new(None);
+
+struct MainState {
+    rx: mpsc::Receiver<Job>,
+    warning: Option<(Retained<NSWindow>, Instant)>,
+    status_item: Retained<NSStatusItem>,
+    menu: Retained<NSMenu>,
+    last_applied_view: Option<TrayView>,
+}
+
+thread_local! {
+    static MAIN_STATE: RefCell<Option<MainState>> = const { RefCell::new(None) };
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    struct TickTarget;
+
+    impl TickTarget {
+        #[unsafe(method(tick:))]
+        fn __tick(&self, _timer: &NSTimer) {
+            tick(self.mtm());
+        }
+    }
+);
+
+impl TickTarget {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(());
+        unsafe { msg_send![super(this), init] }
+    }
+}
 
 /// Queue a job for the main thread. False if the main loop is not running.
 fn send_job(job: Job) -> bool {
@@ -94,20 +143,47 @@ pub fn run_main_thread<F: FnOnce() + Send + 'static>(client: F) {
         .expect("failed to start the client thread");
 
     let app = NSApplication::sharedApplication(mtm);
-    // Accessory: no Dock icon and no menu bar, but the app may show windows.
+    // Accessory: no Dock icon and no application menu bar, but the app may
+    // show windows and a status bar item.
     unsafe {
         let _ = app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
         app.finishLaunching();
     }
 
-    let mut warning: Option<(Retained<NSWindow>, Instant)> = None;
-    loop {
-        match CLIENT_STATE.load(Ordering::SeqCst) {
-            CLIENT_RETURNED => std::process::exit(0),
-            CLIENT_PANICKED => std::process::exit(1),
-            _ => {}
-        }
+    let (status_item, menu) = create_status_item(mtm);
+    let initial_view = LAST_TRAY_VIEW
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_else(|| build_tray_view(None));
+    apply_tray_view(mtm, &status_item, &menu, &initial_view);
 
+    MAIN_STATE.with(|cell| {
+        *cell.borrow_mut() = Some(MainState {
+            rx,
+            warning: None,
+            status_item,
+            menu,
+            last_applied_view: Some(initial_view),
+        });
+    });
+
+    // Register a repeating timer in NSRunLoopCommonModes so `tick` keeps
+    // running while an NSMenu is open or a mouse button is held down.
+    let _tick_target = TickTarget::new(mtm);
+    let _timer = unsafe {
+        let timer = NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
+            LOOP_WAIT_SECS,
+            &_tick_target,
+            sel!(tick:),
+            None,
+            true,
+        );
+        NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+        timer
+    };
+
+    loop {
         autoreleasepool(|_| {
             unsafe {
                 let until = NSDate::dateWithTimeIntervalSinceNow(LOOP_WAIT_SECS);
@@ -122,36 +198,65 @@ pub fn run_main_thread<F: FnOnce() + Send + 'static>(client: F) {
                 }
             }
 
-            while let Ok(job) = rx.try_recv() {
-                run_job(mtm, job, &mut warning);
-            }
-
-            refresh_foreground();
-
-            let expired = warning
-                .as_ref()
-                .map(|(_, shown)| shown.elapsed() >= WARNING_DURATION)
-                .unwrap_or(false);
-            if expired {
-                if let Some((window, _)) = warning.take() {
-                    window.close();
-                }
-            }
+            tick(mtm);
         });
     }
 }
 
-fn run_job(mtm: MainThreadMarker, job: Job, warning: &mut Option<(Retained<NSWindow>, Instant)>) {
+/// Drain queued jobs, refresh the foreground app, expire old warnings, and
+/// check whether the client thread exited. Safe to re-enter from the
+/// common-modes timer: if already borrowed, returns immediately.
+fn tick(mtm: MainThreadMarker) {
+    match CLIENT_STATE.load(Ordering::SeqCst) {
+        CLIENT_RETURNED => std::process::exit(0),
+        CLIENT_PANICKED => std::process::exit(1),
+        _ => {}
+    }
+
+    MAIN_STATE.with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return;
+        };
+        let Some(state) = guard.as_mut() else {
+            return;
+        };
+
+        while let Ok(job) = state.rx.try_recv() {
+            run_job(mtm, job, state);
+        }
+
+        refresh_foreground();
+
+        let expired = state
+            .warning
+            .as_ref()
+            .map(|(_, shown)| shown.elapsed() >= WARNING_DURATION)
+            .unwrap_or(false);
+        if expired {
+            if let Some((window, _)) = state.warning.take() {
+                window.close();
+            }
+        }
+    });
+}
+
+fn run_job(mtm: MainThreadMarker, job: Job, state: &mut MainState) {
     match job {
         Job::Quit { app_id, reply } => {
             let _ = reply.send(quit_matching(&app_id));
         }
         Job::Warn { title, message } => {
             // A newer warning replaces the one on screen.
-            if let Some((old, _)) = warning.take() {
+            if let Some((old, _)) = state.warning.take() {
                 old.close();
             }
-            *warning = Some((show_warning_window(mtm, &title, &message), Instant::now()));
+            state.warning = Some((show_warning_window(mtm, &title, &message), Instant::now()));
+        }
+        Job::UpdateTray(view) => {
+            if state.last_applied_view.as_ref() != Some(&view) {
+                apply_tray_view(mtm, &state.status_item, &state.menu, &view);
+                state.last_applied_view = Some(view);
+            }
         }
         Job::Call(f) => unsafe { f() },
     }
@@ -163,6 +268,70 @@ pub(super) fn call_on_main_thread(f: unsafe extern "C" fn()) {
     if MainThreadMarker::new().is_some() || !send_job(Job::Call(f)) {
         unsafe { f() }
     }
+}
+
+// ---- Menu bar status item ----
+
+fn create_status_item(mtm: MainThreadMarker) -> (Retained<NSStatusItem>, Retained<NSMenu>) {
+    let status_bar = NSStatusBar::systemStatusBar();
+    let status_item = status_bar.statusItemWithLength(NSVariableStatusItemLength);
+    // Not removable by the child (no RemovalAllowed flag).
+    status_item.setBehavior(NSStatusItemBehavior::empty());
+    status_item.setVisible(true);
+
+    let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Watchtower"));
+    menu.setAutoenablesItems(false);
+    status_item.setMenu(Some(&menu));
+
+    (status_item, menu)
+}
+
+fn apply_tray_view(
+    mtm: MainThreadMarker,
+    status_item: &NSStatusItem,
+    menu: &NSMenu,
+    view: &TrayView,
+) {
+    if let Some(button) = status_item.button(mtm) {
+        button.setTitle(&NSString::from_str(view.menu_bar_title()));
+        button.setToolTip(Some(&NSString::from_str(&view.tooltip)));
+    }
+
+    let existing_count = menu.numberOfItems();
+    if existing_count >= 0 && existing_count as usize == view.lines.len() {
+        for (i, line) in view.lines.iter().enumerate() {
+            if let Some(item) = menu.itemAtIndex(i as NSInteger) {
+                item.setTitle(&NSString::from_str(line));
+            }
+        }
+    } else {
+        menu.removeAllItems();
+        let empty_key = NSString::from_str("");
+        for line in &view.lines {
+            let item = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(mtm),
+                    &NSString::from_str(line),
+                    None,
+                    &empty_key,
+                )
+            };
+            item.setEnabled(false);
+            menu.addItem(&item);
+        }
+    }
+}
+
+/// Update the menu bar title, tooltip, and informational menu lines. Skips
+/// work when unchanged and never blocks the sync loop.
+pub fn update_tray(view: &TrayView) {
+    if let Ok(mut last) = LAST_TRAY_VIEW.lock() {
+        if last.as_ref() == Some(view) {
+            return;
+        }
+        *last = Some(view.clone());
+    }
+    let _ = send_job(Job::UpdateTray(view.clone()));
 }
 
 // ---- Foreground app ----

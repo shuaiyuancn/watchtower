@@ -4,6 +4,7 @@
 //! these hosts before the platform module existed.
 
 use super::ForegroundApp;
+use crate::status::TrayView;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tracing::info;
@@ -49,6 +50,10 @@ pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
 
 pub fn start_tray(device_id: String) {
     let _ = device_id;
+}
+
+pub fn update_tray(view: &TrayView) {
+    let _ = view;
 }
 
 pub fn foreground_app() -> Option<ForegroundApp> {

@@ -194,6 +194,30 @@ export interface EnforcementDecision {
   remainingGlobalSeconds?: number;
 }
 
+export interface CurfewStatus {
+  start: string; // "HH:MM"
+  end: string; // "HH:MM"
+  active: boolean;
+  startsInDays: number;
+}
+
+export interface CategoryLimitStatus {
+  category: AppCategory;
+  limitSeconds: number | null;
+  remainingSeconds: number | null;
+  weekendOnly: boolean;
+  blockedToday: boolean;
+}
+
+export interface ScreenTimeStatus {
+  linked: boolean;
+  lockReason: string | null;
+  limitSeconds: number | null;
+  remainingSeconds: number | null;
+  curfew: CurfewStatus | null;
+  categories: CategoryLimitStatus[];
+}
+
 export interface AppActivityLog {
   id: string;
   deviceId: string;

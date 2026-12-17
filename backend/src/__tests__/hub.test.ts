@@ -323,4 +323,55 @@ describe('WebSocketHub', () => {
       expect(text).not.toContain('<!channel>');
     });
   });
+
+  describe('HEARTBEAT_ACK status', () => {
+    it('includes computed screen time status for linked and unlinked devices', () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-08-24T15:00:00Z')); // Monday 15:00 UTC
+
+      // Unlinked device
+      const unlinkedWs = connect('unlinked-pc', 'windows');
+      unlinkedWs.receive({ type: 'HEARTBEAT', currentApp: 'chrome.exe', elapsedActiveDeltaSeconds: 3 });
+      const unlinkedAck = unlinkedWs.sent.find((m) => m.type === 'HEARTBEAT_ACK');
+      expect(unlinkedAck.status).toEqual({
+        linked: false,
+        lockReason: null,
+        limitSeconds: null,
+        remainingSeconds: null,
+        curfew: null,
+        categories: []
+      });
+
+      // Manually locked unlinked device keeps lockReason
+      store.setDeviceManualLock('unlinked-pc', true);
+      unlinkedWs.sent = [];
+      unlinkedWs.receive({ type: 'HEARTBEAT', currentApp: 'chrome.exe', elapsedActiveDeltaSeconds: 3 });
+      const lockedUnlinkedAck = unlinkedWs.sent.find((m) => m.type === 'HEARTBEAT_ACK');
+      expect(lockedUnlinkedAck.status.linked).toBe(false);
+      expect(lockedUnlinkedAck.status.lockReason).toBe('MANUAL_LOCK');
+
+      // Linked device with limit, curfew, and category limit
+      const child = store.createChild({ name: 'Leo', timeZone: 'UTC' });
+      store.updateChildPolicy(child.id, {
+        dailyGlobalLimitSeconds: 7200,
+        bedtime: { enabled: true, startHour: 21, startMinute: 0, endHour: 7, endMinute: 0 },
+        categoryLimits: [{ category: 'Games', dailyLimitSeconds: 3600, weekendOnly: true }]
+      });
+      store.linkDeviceToChild('leo-pc', child.id);
+
+      const linkedWs = connect('leo-pc', 'windows');
+      linkedWs.receive({ type: 'HEARTBEAT', currentApp: 'chrome.exe', elapsedActiveDeltaSeconds: 30 });
+      const linkedAck = linkedWs.sent.find((m) => m.type === 'HEARTBEAT_ACK');
+      expect(linkedAck.status).toEqual({
+        linked: true,
+        lockReason: null,
+        limitSeconds: 7200,
+        remainingSeconds: 7170,
+        curfew: { start: '21:00', end: '07:00', active: false, startsInDays: 0 },
+        categories: [
+          { category: 'Games', limitSeconds: 3600, remainingSeconds: 3600, weekendOnly: true, blockedToday: true }
+        ]
+      });
+    });
+  });
 });

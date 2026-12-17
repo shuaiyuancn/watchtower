@@ -7,6 +7,7 @@ use tracing::{error, info, warn};
 use crate::config::ClientConfig;
 use crate::notifier::show_warning;
 use crate::platform::{self, ForegroundApp};
+use crate::status::{build_tray_view, parse_status};
 use crate::telemetry::{inspect_im_activity, inspect_youtube_activity};
 use crate::tracker::counts_as_idle;
 use crate::sync::lock_verify::{LockVerifier, LOCK_GRACE};
@@ -234,6 +235,7 @@ pub async fn run_sync_loop(config: ClientConfig) {
             }
         }
 
+        platform::update_tray(&build_tray_view(None));
         sleep(Duration::from_secs(5)).await;
     }
 }
@@ -300,6 +302,18 @@ async fn handle_server_message(raw_text: &str, current_app: &str, verifier: &mut
                 // again within seconds.
                 warn!("Enforcement: Daily limit or curfew reached. Locking workstation!");
                 reply = request_lock(verifier).or(reply);
+            }
+        }
+
+        // 1b. Update tray / menu bar when HEARTBEAT_ACK carries a valid status.
+        // An ACK without a status (older server) leaves the tray alone.
+        if server_msg.msg_type == "HEARTBEAT_ACK" {
+            if let Some(raw_status) = server_msg.status {
+                if let Some(parsed) = parse_status(raw_status) {
+                    platform::update_tray(&build_tray_view(Some(&parsed)));
+                } else {
+                    warn!("Ignoring malformed status payload in HEARTBEAT_ACK");
+                }
             }
         }
 

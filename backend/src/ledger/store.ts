@@ -18,9 +18,11 @@ import {
   AppActivityLog,
   HourlyUsageSummary,
   AppCategory,
-  Platform
+  Platform,
+  ScreenTimeStatus
 } from '../types.js';
 import {
+  buildScreenTimeStatus,
   createDefaultChildPolicy,
   defaultAppRulesFor,
   evaluateEnforcement,
@@ -1152,6 +1154,7 @@ export class WatchtowerStore {
 
   public recordHeartbeat(payload: ClientHeartbeatPayload): {
     decision: EnforcementDecision;
+    status: ScreenTimeStatus;
     device: DeviceRecord;
     child: Child | null;
     usage: DailyUsageSummary;
@@ -1312,10 +1315,12 @@ export class WatchtowerStore {
       localNow,
       { manualLock: device.manualLock, platform: device.platform }
     );
+    const status = buildScreenTimeStatus(child, childUsage, decision, localNow);
     this.persistDailyUsage(deviceUsage);
 
     return {
       decision,
+      status,
       device,
       child,
       usage: deviceUsage,

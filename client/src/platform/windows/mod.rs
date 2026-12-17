@@ -12,7 +12,7 @@ use std::process::Command;
 pub use enforce::{lock_device, quit_app};
 pub use foreground::{foreground_app, idle_seconds, is_locked};
 pub use single_instance::acquire_single_instance;
-pub use tray::start_tray;
+pub use tray::{start_tray, update_tray};
 pub use warning::show_warning;
 
 pub const PLATFORM_NAME: &str = "windows";

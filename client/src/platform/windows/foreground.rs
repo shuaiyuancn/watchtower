@@ -2,6 +2,7 @@
 
 use crate::platform::ForegroundApp;
 use std::path::Path;
+use std::sync::Mutex;
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::System::RemoteDesktop::{
@@ -18,6 +19,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
 };
 
+/// The last foreground app belonging to a process other than Watchtower itself.
+/// Opening the tray popup calls `SetForegroundWindow` on our own window; returning
+/// the last other app prevents that from pausing screen time or making `quit_app`
+/// target Watchtower.
+static LAST_OTHER_APP: Mutex<Option<ForegroundApp>> = Mutex::new(None);
+
 /// The foreground window's app. The app identifier is the executable file
 /// name (e.g. `chrome.exe`); Windows has no separate display name.
 pub fn foreground_app() -> Option<ForegroundApp> {
@@ -27,7 +34,17 @@ pub fn foreground_app() -> Option<ForegroundApp> {
             return None;
         }
 
-        // 1. Get Window Title
+        // 1. Get Process ID first so we can ignore our own tray/warning windows.
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        if pid == std::process::id() {
+            return LAST_OTHER_APP.lock().ok().and_then(|g| g.clone());
+        }
+
+        // 2. Get Window Title
         let mut title_buf = [0u16; 512];
         let title_len = GetWindowTextW(hwnd, &mut title_buf);
         let window_title = if title_len > 0 {
@@ -35,13 +52,6 @@ pub fn foreground_app() -> Option<ForegroundApp> {
         } else {
             String::new()
         };
-
-        // 2. Get Process ID
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0 {
-            return None;
-        }
 
         // 3. Query Process Executable Name
         let process_handle: Result<HANDLE, _> =
@@ -74,11 +84,15 @@ pub fn foreground_app() -> Option<ForegroundApp> {
             "system.exe".to_string()
         };
 
-        Some(ForegroundApp {
+        let fg = ForegroundApp {
             app_id: executable_name,
             display_name: None,
             window_title,
-        })
+        };
+        if let Ok(mut last) = LAST_OTHER_APP.lock() {
+            *last = Some(fg.clone());
+        }
+        Some(fg)
     }
 }
 

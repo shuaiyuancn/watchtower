@@ -18,7 +18,7 @@ mod single_instance;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub use app::{foreground_app, quit_app, run_main_thread, show_warning};
+pub use app::{foreground_app, quit_app, run_main_thread, show_warning, update_tray};
 pub use lock::{lock_device, lock_failure_reason};
 pub use session::{idle_seconds, is_locked};
 pub use single_instance::{acquire_single_instance, SingleInstanceGuard};
@@ -62,7 +62,7 @@ pub const FALLBACK_DEVICE_ID: &str = "mac";
 /// No console window to hide: launchd starts the client without a terminal.
 pub fn hide_console() {}
 
-/// No menu bar icon.
+/// Menu bar icon is created on the main thread inside `run_main_thread`.
 pub fn start_tray(device_id: String) {
     let _ = device_id;
 }
