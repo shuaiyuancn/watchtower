@@ -8,10 +8,13 @@ import {
   ClientHeartbeatPayload,
   DeviceRecord,
   EnforcementDecision,
+  OfflineLockReason,
+  OfflinePolicy,
   ServerCommand,
   Platform
 } from '../types.js';
 import { parsePlatform } from '../ledger/rules.js';
+import { buildOfflinePolicy, getOfflineLockReason } from '../ledger/offline-policy.js';
 
 // Bound every field a client can send so a malicious or buggy client cannot
 // exhaust storage or memory (M2).
@@ -33,7 +36,10 @@ const HeartbeatSchema = z.object({
   // parsePlatform rather than rejecting the whole heartbeat.
   platform: z.unknown().optional(),
   // Display name of currentApp (macOS clients). Shown to the parent only.
-  appDisplayName: STR(128).optional()
+  appDisplayName: STR(128).optional(),
+  // Optional offline screen-time report; validated as hostile input by the store
+  // rather than rejecting the whole heartbeat.
+  offlineReport: z.unknown().optional()
 }).passthrough();
 
 // Sent by a client that tried to lock the screen and found it did not lock
@@ -45,6 +51,10 @@ const LockFailedSchema = z.object({
 
 // At most one lock-failure Slack alert per device in this window.
 export const LOCK_FAILED_ALERT_INTERVAL_MS = 10 * 60 * 1000;
+
+// Send offlinePolicy on the first ACK of each connection, immediately when
+// `locked` changes, and otherwise at most once per this interval.
+export const OFFLINE_POLICY_SEND_INTERVAL_MS = 30_000;
 
 // Client text going into a Slack message: one line, no mrkdwn or <!channel>
 // style mentions.
@@ -68,6 +78,12 @@ interface DeviceEnforcementState {
   warn: boolean;
   kill: boolean;
   manualLock: boolean;
+}
+
+interface ClientConnectionState {
+  announced: boolean;
+  lastOfflinePolicySentAt: number | null;
+  lastOfflineLock: OfflineLockReason | null;
 }
 
 export class WebSocketHub {
@@ -105,7 +121,11 @@ export class WebSocketHub {
 
     // The "device connected" Slack notice is deferred to the first heartbeat so
     // it can include the client's version and whether it is up to date.
-    const conn = { announced: false };
+    const conn: ClientConnectionState = {
+      announced: false,
+      lastOfflinePolicySentAt: null,
+      lastOfflineLock: null
+    };
 
     // Send initial policy sync immediately upon connection (same wire protocol)
     const wirePolicy = this.store.getEffectiveWirePolicy(deviceId);
@@ -324,7 +344,7 @@ export class WebSocketHub {
     });
   }
 
-  private handleClientMessage(deviceId: string, msg: any, ws: WebSocket, conn?: { announced: boolean }): void {
+  private handleClientMessage(deviceId: string, msg: any, ws: WebSocket, conn?: ClientConnectionState): void {
     if (msg?.type === 'HEARTBEAT') {
       const parsed = HeartbeatSchema.safeParse(msg);
       if (!parsed.success) {
@@ -345,7 +365,8 @@ export class WebSocketHub {
         clientVersion: typeof m.version === 'string' ? m.version : undefined,
         binaryHash: typeof m.binaryHash === 'string' ? m.binaryHash : undefined,
         platform: parsePlatform(m.platform),
-        appDisplayName: typeof m.appDisplayName === 'string' ? m.appDisplayName : undefined
+        appDisplayName: typeof m.appDisplayName === 'string' ? m.appDisplayName : undefined,
+        offlineReport: m.offlineReport
       };
 
       const {
@@ -356,7 +377,10 @@ export class WebSocketHub {
         usage,
         childUsage,
         childChanged,
-        deviceChanged
+        deviceChanged,
+        offlineReportAccepted,
+        effectiveTimeZone,
+        nowMs
       } = this.store.recordHeartbeat(payload);
 
       // First heartbeat of this connection: announce the device (with version
@@ -382,6 +406,29 @@ export class WebSocketHub {
       // Log enforcement events on their rising edge only (per child for limits/curfew, per device for manual lock).
       this.logEnforcementTransitions(deviceId, child, decision, payload.currentApp);
 
+      // Compute offlinePolicy only on ACKs that send it: first ACK of the
+      // connection, immediately when `locked` changes, or every 30s.
+      const currentLocked = getOfflineLockReason(child, device.manualLock);
+      let offlinePolicy: OfflinePolicy | undefined;
+      if (
+        !conn ||
+        conn.lastOfflinePolicySentAt === null ||
+        currentLocked !== conn.lastOfflineLock ||
+        nowMs - conn.lastOfflinePolicySentAt >= OFFLINE_POLICY_SEND_INTERVAL_MS
+      ) {
+        offlinePolicy = buildOfflinePolicy({
+          policy: child,
+          manualLock: device.manualLock,
+          usageToday: childUsage,
+          timeZone: effectiveTimeZone,
+          nowMs
+        });
+        if (conn) {
+          conn.lastOfflinePolicySentAt = nowMs;
+          conn.lastOfflineLock = currentLocked;
+        }
+      }
+
       // Reply back to client with heartbeat ACK, enforcement decision, and tray status
       const wirePolicy = this.store.getEffectiveWirePolicy(deviceId);
       const response = {
@@ -394,7 +441,9 @@ export class WebSocketHub {
           bonusSecondsToday: wirePolicy.bonusSecondsToday,
           warningThresholdSeconds: wirePolicy.warningThresholdSeconds,
           emergencyLock: wirePolicy.emergencyLock
-        }
+        },
+        ...(offlinePolicy ? { offlinePolicy } : {}),
+        ...(offlineReportAccepted !== undefined ? { offlineReportAccepted } : {})
       };
       ws.send(JSON.stringify(response));
 

@@ -156,6 +156,38 @@ export interface ClientHeartbeatPayload {
   binaryHash?: string; // SHA-256 of the running client binary
   platform?: Platform; // validated platform from the heartbeat; absent = no information
   appDisplayName?: string; // display name of currentApp (macOS clients); display only
+  offlineReport?: unknown; // validated as hostile input by the store
+}
+
+export interface OfflineCurfewWindow {
+  from: number;
+  until: number;
+}
+
+export interface OfflineDayAllowance {
+  from: number;
+  until: number;
+  remainingSeconds: number | null;
+}
+
+export type OfflineLockReason = 'EMERGENCY_LOCK' | 'MANUAL_LOCK';
+
+export interface OfflinePolicy {
+  generatedAt: number;
+  expiresAt: number;
+  locked: OfflineLockReason | null;
+  curfews: OfflineCurfewWindow[];
+  days: OfflineDayAllowance[];
+}
+
+export interface OfflineReportDay {
+  at: number;
+  seconds: number;
+}
+
+export interface OfflineReport {
+  id: string;
+  days: OfflineReportDay[];
 }
 
 export interface TelemetryEvent {
