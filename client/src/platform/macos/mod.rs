@@ -62,6 +62,14 @@ pub const FALLBACK_DEVICE_ID: &str = "mac";
 /// No console window to hide: launchd starts the client without a terminal.
 pub fn hide_console() {}
 
+/// Only used by the Windows SYSTEM supervisor.
+pub fn set_managed_mode(_managed: bool) {}
+
+/// Supervisor mode is Windows-only.
+pub fn run_supervisor(_user_sid: &str, _config: Option<&str>) -> Result<(), String> {
+    Err("--supervise is only supported on Windows".to_string())
+}
+
 /// Menu bar icon is created on the main thread inside `run_main_thread`.
 pub fn start_tray(device_id: String) {
     let _ = device_id;

@@ -585,10 +585,10 @@ describe('Watchtower Authentication & Password Protection', () => {
     expect(plain.statusCode).toBe(200);
     expect(plain.body).toContain('$TargetUser = ""');
 
-    // Hardened: target account is embedded, with the lock-down and SYSTEM updater.
+    // Hardened: target account is embedded, with the lock-down, SYSTEM supervisor, and SYSTEM updater.
     const hardened = await app.inject({ method: 'GET', url: '/api/install.ps1?user=Leo%20Y' });
     expect(hardened.body).toContain('$TargetUser = "Leo Y"');
-    expect(hardened.body).toContain('New-ScheduledTaskPrincipal -UserId $TargetUser -LogonType Interactive');
+    expect(hardened.body).toContain('--supervise --user-sid $($TargetSid.Value)');
     expect(hardened.body).toContain('/inheritance:r');
     expect(hardened.body).toContain('SystemDiagnosticsUpdateTask');
     // The SYSTEM updater checks for a new release every 30 minutes.
@@ -596,13 +596,13 @@ describe('Watchtower Authentication & Password Protection', () => {
     // ...and restores the binary when it is missing instead of hashing a file that is not there.
     expect(hardened.body).toContain('if ((Test-Path $exe) -and ((Get-FileHash $exe');
 
-    // SYSTEM watchdog: a long-running, SYSTEM-owned loop the Standard user cannot stop,
-    // which relaunches the client (via the admin-owned user task) after it is killed.
+    // SYSTEM supervisor: runs watchtower.exe --supervise in session 0 as SYSTEM/Highest,
+    // keeping the client running as SYSTEM in the target user's interactive session.
     expect(hardened.body).toContain('Register-ScheduledTask -TaskName $WatchdogTaskName -Action $wdAction');
     expect(hardened.body).toContain('New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest');
-    expect(hardened.body).toContain("Start-ScheduledTask -TaskName $taskName");
-    // The watchdog must defer to an in-progress self-update instead of racing the swap.
-    expect(hardened.body).toContain('update.lock');
+    expect(hardened.body).toContain('Start-ScheduledTask -TaskName $taskName');
+    // The updater stops and restarts the supervisor task directly; update.lock is no longer used.
+    expect(hardened.body).not.toContain('New-Item -Path $lock');
 
     // Injection attempt: quotes, $, backticks, ; and parentheses are stripped.
     const evil = await app.inject({

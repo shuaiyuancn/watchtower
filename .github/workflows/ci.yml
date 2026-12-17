@@ -55,6 +55,10 @@ jobs:
         working-directory: ./client
         run: cargo test
 
+      - name: Run SYSTEM supervisor smoke test
+        shell: powershell
+        run: ./client/tests/supervisor-smoke.ps1 -ExePath ./client/target/debug/watchtower-client.exe
+
   client-macos:
     name: client-macos
     # macos-latest is an Apple Silicon image; the step below fails if it is not arm64.

@@ -23,6 +23,10 @@
 //! - `fn run_main_thread<F: FnOnce() + Send + 'static>(client: F)`: owns the
 //!   process main thread and runs `client` (the tokio runtime) on it or beside it
 //! - `fn hide_console()`
+//! - `fn set_managed_mode(managed: bool)`: mark the client as launched by a
+//!   privileged supervisor (Windows hardened mode)
+//! - `fn run_supervisor(user_sid: &str, config: Option<&str>) -> Result<(), String>`:
+//!   run the session-0 supervisor loop (Windows only; other platforms return Err)
 //! - `fn acquire_single_instance() -> Option<SingleInstanceGuard>`: None if
 //!   another client is running; the guard holds the lock until dropped
 //! - `fn start_tray(device_id: String)`: the client's tray or menu-bar presence

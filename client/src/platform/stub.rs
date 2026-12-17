@@ -42,6 +42,12 @@ pub fn run_main_thread<F: FnOnce() + Send + 'static>(client: F) {
 
 pub fn hide_console() {}
 
+pub fn set_managed_mode(_managed: bool) {}
+
+pub fn run_supervisor(_user_sid: &str, _config: Option<&str>) -> Result<(), String> {
+    Err("--supervise is only supported on Windows".to_string())
+}
+
 pub struct SingleInstanceGuard;
 
 pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {

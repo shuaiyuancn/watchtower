@@ -3,17 +3,37 @@
 mod enforce;
 mod foreground;
 mod single_instance;
+mod supervisor;
 mod tray;
+mod user_proc;
 mod warning;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use enforce::{lock_device, quit_app};
 pub use foreground::{foreground_app, idle_seconds, is_locked};
 pub use single_instance::acquire_single_instance;
+pub use supervisor::run_supervisor;
 pub use tray::{start_tray, update_tray};
 pub use warning::show_warning;
+
+static MANAGED_MODE: AtomicBool = AtomicBool::new(false);
+
+/// Mark this process as a managed child started by the SYSTEM supervisor.
+/// Enables the privileges needed to query the interactive session user's token
+/// and spawn child helpers (toasts, taskkill, rundll32) under that token.
+pub fn set_managed_mode(managed: bool) {
+    MANAGED_MODE.store(managed, Ordering::SeqCst);
+    if managed {
+        user_proc::enable_privileges(user_proc::SUPERVISOR_PRIVILEGES);
+    }
+}
+
+pub(crate) fn is_managed_mode() -> bool {
+    MANAGED_MODE.load(Ordering::SeqCst)
+}
 
 pub const PLATFORM_NAME: &str = "windows";
 
