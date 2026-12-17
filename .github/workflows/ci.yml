@@ -86,6 +86,20 @@ jobs:
         working-directory: ./client
         run: cargo test
 
+      # Unit tests never start the AppKit main loop or the menu bar item, and a
+      # crash there would leave a Mac unprotected. Nothing listens on port 9.
+      - name: Start the client and check it stays up
+        working-directory: ./client
+        run: |
+          echo '{"server_url":"ws://127.0.0.1:9/ws/client","device_id":"ci-mac","auto_update":false,"heartbeat_interval_secs":3}' > "$RUNNER_TEMP/config.json"
+          ./target/debug/watchtower-client --foreground --config "$RUNNER_TEMP/config.json" > "$RUNNER_TEMP/client.log" 2>&1 &
+          pid=$!
+          sleep 15
+          cat "$RUNNER_TEMP/client.log"
+          kill -0 "$pid"
+          grep -q "Connection failed" "$RUNNER_TEMP/client.log"
+          kill "$pid"
+
       - name: Build client (release)
         working-directory: ./client
         run: cargo build --release

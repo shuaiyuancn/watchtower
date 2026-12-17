@@ -350,6 +350,7 @@ export class WebSocketHub {
 
       const {
         decision,
+        status,
         device,
         child,
         usage,
@@ -381,11 +382,12 @@ export class WebSocketHub {
       // Log enforcement events on their rising edge only (per child for limits/curfew, per device for manual lock).
       this.logEnforcementTransitions(deviceId, child, decision, payload.currentApp);
 
-      // Reply back to client with heartbeat ACK and enforcement decision (unchanged wire protocol)
+      // Reply back to client with heartbeat ACK, enforcement decision, and tray status
       const wirePolicy = this.store.getEffectiveWirePolicy(deviceId);
       const response = {
         type: 'HEARTBEAT_ACK',
         decision,
+        status,
         policyVersion: Date.now(),
         policy: {
           dailyGlobalLimitSeconds: wirePolicy.dailyGlobalLimitSeconds,

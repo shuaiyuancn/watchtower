@@ -141,6 +141,27 @@ mod tests {
         assert_eq!(v["type"], "LOCK_FAILED");
         assert_eq!(v["reason"], "x");
     }
+
+    #[test]
+    fn malformed_status_does_not_break_enforcement_decision_parsing() {
+        let raw = r#"{
+            "type": "HEARTBEAT_ACK",
+            "decision": {
+                "shouldKillApp": false,
+                "shouldLogoffUser": true,
+                "shouldWarn": true,
+                "warningMessage": "Bedtime curfew is active.",
+                "reason": "BEDTIME_CURFEW"
+            },
+            "status": { "linked": "not-a-bool", "curfew": 12345 }
+        }"#;
+        let msg: ServerMessage = serde_json::from_str(raw).expect("ServerMessage must still parse");
+        let decision = msg.decision.expect("decision must be preserved");
+        assert!(decision.should_logoff_user);
+        assert_eq!(decision.reason.as_deref(), Some("BEDTIME_CURFEW"));
+        let raw_status = msg.status.expect("raw status value present");
+        assert!(crate::status::parse_status(raw_status).is_none());
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -196,4 +217,6 @@ pub struct ServerMessage {
     pub msg_type: String,
     pub decision: Option<EnforcementDecision>,
     pub command: Option<ServerCommand>,
+    #[serde(default)]
+    pub status: Option<serde_json::Value>,
 }

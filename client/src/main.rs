@@ -7,6 +7,7 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 mod config;
 mod notifier;
 mod platform;
+mod status;
 mod sync;
 mod telemetry;
 mod tracker;

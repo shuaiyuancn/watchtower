@@ -2,11 +2,14 @@ import {
   AppCategory, 
   AppRule,
   BedtimeWindow,
+  CategoryLimitStatus,
   ChildPolicy,
+  CurfewStatus,
   DevicePolicy,
   UsageSummary,
   EnforcementDecision,
-  Platform
+  Platform,
+  ScreenTimeStatus
 } from '../types.js';
 
 export interface EnforcementOptions {
@@ -505,5 +508,141 @@ export function evaluateEnforcement(
     shouldWarn: false,
     remainingAppSeconds: Number.isFinite(remainingAppSeconds) ? remainingAppSeconds : undefined,
     remainingGlobalSeconds: Number.isFinite(remainingGlobalSeconds) ? remainingGlobalSeconds : undefined
+  };
+}
+
+function formatClock(hour: number, minute: number): string {
+  return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+}
+
+function buildCurfewStatus(
+  policy: Pick<ChildPolicy, 'bedtime'>,
+  now: Date
+): CurfewStatus | null {
+  if (!policy.bedtime || !policy.bedtime.enabled) {
+    return null;
+  }
+
+  const currentMinutes = now.getUTCHours() * 60 + now.getUTCMinutes();
+  const weekday = now.getUTCDay();
+
+  // Active curfew that started today.
+  const today = getBedtimeWindow(policy, weekday);
+  const tStart = today.startHour * 60 + today.startMinute;
+  const tEnd = today.endHour * 60 + today.endMinute;
+  if (
+    (tStart > tEnd && currentMinutes >= tStart) ||
+    (tStart < tEnd && currentMinutes >= tStart && currentMinutes < tEnd)
+  ) {
+    return {
+      start: formatClock(today.startHour, today.startMinute),
+      end: formatClock(today.endHour, today.endMinute),
+      active: true,
+      startsInDays: 0
+    };
+  }
+
+  // Morning tail of the overnight curfew that started yesterday.
+  const yesterday = getBedtimeWindow(policy, (weekday + 6) % 7);
+  const yStart = yesterday.startHour * 60 + yesterday.startMinute;
+  const yEnd = yesterday.endHour * 60 + yesterday.endMinute;
+  if (yStart > yEnd && currentMinutes < yEnd) {
+    return {
+      start: formatClock(yesterday.startHour, yesterday.startMinute),
+      end: formatClock(yesterday.endHour, yesterday.endMinute),
+      active: true,
+      startsInDays: 0
+    };
+  }
+
+  // Next curfew to start: today (only if its start is still ahead), then the
+  // following 7 days, skipping empty windows (start == end).
+  if (tStart !== tEnd && tStart > currentMinutes) {
+    return {
+      start: formatClock(today.startHour, today.startMinute),
+      end: formatClock(today.endHour, today.endMinute),
+      active: false,
+      startsInDays: 0
+    };
+  }
+
+  for (let offset = 1; offset <= 7; offset++) {
+    const w = getBedtimeWindow(policy, (weekday + offset) % 7);
+    const start = w.startHour * 60 + w.startMinute;
+    const end = w.endHour * 60 + w.endMinute;
+    if (start !== end) {
+      return {
+        start: formatClock(w.startHour, w.startMinute),
+        end: formatClock(w.endHour, w.endMinute),
+        active: false,
+        startsInDays: offset
+      };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Compute the screen-time status snapshot sent to the client in HEARTBEAT_ACK
+ * for display in the tray / menu bar. All time calculations use the child's
+ * local clock (`now`, already shifted to the child's time zone). Seconds are
+ * whole numbers because the client parses them as integers.
+ */
+export function buildScreenTimeStatus(
+  policy: Pick<ChildPolicy, 'dailyGlobalLimitSeconds' | 'dailyLimitsByWeekday' | 'bonusSecondsToday' | 'bedtime' | 'categoryLimits'> | null,
+  usage: UsageSummary | null,
+  decision: EnforcementDecision,
+  now: Date = new Date()
+): ScreenTimeStatus {
+  const lockReason = decision.shouldLogoffUser ? (decision.reason ?? null) : null;
+
+  if (!policy) {
+    return {
+      linked: false,
+      lockReason,
+      limitSeconds: null,
+      remainingSeconds: null,
+      curfew: null,
+      categories: []
+    };
+  }
+
+  const baseDailyLimit = getBaseDailyLimitSeconds(policy, now);
+  const rawEffectiveLimit = baseDailyLimit + (policy.bonusSecondsToday || 0);
+  let limitSeconds: number | null = null;
+  let remainingSeconds: number | null = null;
+  if (baseDailyLimit > 0 && rawEffectiveLimit < 86400) {
+    limitSeconds = Math.max(0, Math.round(rawEffectiveLimit));
+    const totalActiveSeconds = usage?.totalActiveSeconds ?? 0;
+    remainingSeconds = Math.max(0, Math.ceil(limitSeconds - totalActiveSeconds));
+  }
+
+  const curfew = buildCurfewStatus(policy, now);
+
+  const weekend = isWeekend(now);
+  const categorySeconds = usage?.categorySeconds ?? EMPTY_CATEGORY_SECONDS;
+  const categories: CategoryLimitStatus[] = [];
+  for (const c of policy.categoryLimits) {
+    const hasLimit = c.dailyLimitSeconds > 0;
+    const weekendOnly = Boolean(c.weekendOnly);
+    if (!hasLimit && !weekendOnly) continue;
+    const used = categorySeconds[c.category] || 0;
+    categories.push({
+      category: c.category,
+      limitSeconds: hasLimit ? Math.round(c.dailyLimitSeconds) : null,
+      remainingSeconds: hasLimit ? Math.max(0, Math.ceil(c.dailyLimitSeconds - used)) : null,
+      weekendOnly,
+      blockedToday: weekendOnly && !weekend
+    });
+  }
+
+  return {
+    linked: true,
+    lockReason,
+    limitSeconds,
+    remainingSeconds,
+    curfew,
+    categories
   };
 }

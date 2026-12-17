@@ -150,6 +150,18 @@ Telemetry *content* (YouTube titles, chat text) is never sent to Slack.
 
 ---
 
+## Tray and menu bar status
+
+The client shows a status icon in the system tray on Windows and in the menu bar on macOS.
+
+On Windows, the icon displays a short badge with the child's remaining screen time today (whole hours when an hour or more is left, or minutes when under an hour). Hovering over the icon shows a summary tooltip. Clicking the icon opens a read-only menu with the child's remaining daily time, the next or active curfew, and any active category limits (including weekend-only rules). When the device is unlinked, has no daily limit, or is not connected to the server, the icon falls back to the standard shield icon and the menu explains the current state.
+
+On macOS, the menu bar shows the remaining screen time today (or a clock symbol when there is no daily limit, the device is unlinked, or the client is not connected). Clicking it opens the same read-only menu.
+
+The menu is informational only and has no controls to quit or change the client.
+
+---
+
 ## 💻 Windows client
 
 ### Install (1-line)

@@ -26,6 +26,8 @@
 //! - `fn acquire_single_instance() -> Option<SingleInstanceGuard>`: None if
 //!   another client is running; the guard holds the lock until dropped
 //! - `fn start_tray(device_id: String)`: the client's tray or menu-bar presence
+//! - `fn update_tray(view: &TrayView)`: update the tray or menu-bar icon,
+//!   tooltip, and informational menu; non-blocking and skips work when unchanged
 //! - `fn foreground_app() -> Option<ForegroundApp>`
 //! - `fn idle_seconds() -> u64`: seconds since the last keyboard or mouse input
 //! - `fn is_locked() -> bool`: whether the device's desktop is locked
