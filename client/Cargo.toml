@@ -3,6 +3,7 @@ name = "watchtower-client"
 version = "0.1.0"
 edition = "2021"
 authors = ["Watchtower"]
+license = "MIT"
 description = "Watchtower screen time and parental control client for Windows and macOS"
 
 [dependencies]

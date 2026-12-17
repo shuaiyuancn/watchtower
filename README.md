@@ -297,3 +297,7 @@ cd client  && cargo test    # updater helpers, path handling
 ```
 
 CI (GitHub Actions) builds + tests the backend and compiles/tests the Windows client on every pull request.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
