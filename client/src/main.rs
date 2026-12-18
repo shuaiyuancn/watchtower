@@ -11,6 +11,7 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 mod config;
 mod notifier;
+mod offline;
 mod platform;
 mod status;
 mod sync;
@@ -237,8 +238,36 @@ async fn run_client() {
         });
     }
 
+    // Offline enforcement & usage state. Persisted to state.json next to the
+    // config file in --managed mode only; kept in memory otherwise.
+    let state_path = if is_managed {
+        Some(offline::resolve_state_path(explicit_config))
+    } else {
+        None
+    };
+    let initial_offline = state_path
+        .as_deref()
+        .map(offline::load_state_file)
+        .unwrap_or_default();
+    let offline_state = Arc::new(Mutex::new(offline::OfflineState::new(
+        initial_offline,
+        std::time::Instant::now(),
+        client_config.heartbeat_interval_secs,
+    )));
+
+    // Run offline enforcement in its own task so a hanging connect_async never
+    // delays offline locks or offline time accounting.
+    {
+        let offline_task_state = Arc::clone(&offline_state);
+        let offline_task_path = state_path.clone();
+        let interval_secs = client_config.heartbeat_interval_secs;
+        tokio::spawn(async move {
+            offline::run_offline_loop(offline_task_state, offline_task_path, interval_secs).await;
+        });
+    }
+
     // Run sync loop
-    sync::run_sync_loop(client_config).await;
+    sync::run_sync_loop(client_config, offline_state, state_path).await;
 }
 
 #[cfg(test)]

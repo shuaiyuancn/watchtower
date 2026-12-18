@@ -43,6 +43,10 @@ pub struct ClientHeartbeat {
     /// matched by rules.
     #[serde(rename = "appDisplayName", skip_serializing_if = "Option::is_none", default)]
     pub app_display_name: Option<String>,
+    /// Frozen report of screen time counted while offline, retried until the
+    /// server echoes its `id` in `offlineReportAccepted`.
+    #[serde(rename = "offlineReport", skip_serializing_if = "Option::is_none", default)]
+    pub offline_report: Option<crate::offline::OfflineReport>,
 }
 
 /// Server-side length caps (the server rejects a whole message whose string
@@ -119,19 +123,27 @@ mod tests {
             binary_hash: String::new(),
             platform: None,
             app_display_name: None,
+            offline_report: None,
         };
         let v: serde_json::Value = serde_json::to_value(&hb).unwrap();
         assert!(v.get("platform").is_none());
         assert!(v.get("appDisplayName").is_none());
+        assert!(v.get("offlineReport").is_none());
 
         let hb = ClientHeartbeat {
             platform: Some("macos".into()),
             app_display_name: Some("Safari".into()),
+            offline_report: Some(crate::offline::OfflineReport {
+                id: "rep-1".into(),
+                days: vec![crate::offline::OfflineReportDay { at: 1000, seconds: 12 }],
+            }),
             ..hb
         };
         let v: serde_json::Value = serde_json::to_value(&hb).unwrap();
         assert_eq!(v["platform"], "macos");
         assert_eq!(v["appDisplayName"], "Safari");
+        assert_eq!(v["offlineReport"]["id"], "rep-1");
+        assert_eq!(v["offlineReport"]["days"][0]["seconds"], 12);
     }
 
     #[test]
@@ -161,6 +173,29 @@ mod tests {
         assert_eq!(decision.reason.as_deref(), Some("BEDTIME_CURFEW"));
         let raw_status = msg.status.expect("raw status value present");
         assert!(crate::status::parse_status(raw_status).is_none());
+    }
+
+    #[test]
+    fn malformed_offline_policy_does_not_break_ack_parsing() {
+        let raw = r#"{
+            "type": "HEARTBEAT_ACK",
+            "decision": {
+                "shouldKillApp": false,
+                "shouldLogoffUser": true,
+                "shouldWarn": false
+            },
+            "offlinePolicy": { "generatedAt": "oops", "days": 42 },
+            "offlineReportAccepted": "rep-1"
+        }"#;
+        let msg: ServerMessage = serde_json::from_str(raw).expect("ServerMessage must still parse");
+        let decision = msg.decision.expect("decision must be preserved");
+        assert!(decision.should_logoff_user);
+        assert_eq!(
+            msg.offline_report_accepted.as_ref().and_then(|v| v.as_str()),
+            Some("rep-1")
+        );
+        let raw_pol = msg.offline_policy.expect("raw offlinePolicy present");
+        assert!(crate::offline::parse_offline_policy(raw_pol).is_none());
     }
 }
 
@@ -219,4 +254,8 @@ pub struct ServerMessage {
     pub command: Option<ServerCommand>,
     #[serde(default)]
     pub status: Option<serde_json::Value>,
+    #[serde(rename = "offlinePolicy", default)]
+    pub offline_policy: Option<serde_json::Value>,
+    #[serde(rename = "offlineReportAccepted", default)]
+    pub offline_report_accepted: Option<serde_json::Value>,
 }

@@ -1,11 +1,14 @@
 use futures_util::{SinkExt, StreamExt};
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::time::sleep;
 use tokio_tungstenite::{connect_async, tungstenite::protocol::Message};
 use tracing::{error, info, warn};
 
 use crate::config::ClientConfig;
 use crate::notifier::show_warning;
+use crate::offline::{self, OfflineState};
 use crate::platform::{self, ForegroundApp};
 use crate::status::{build_tray_view, parse_status};
 use crate::telemetry::{inspect_im_activity, inspect_youtube_activity};
@@ -87,11 +90,14 @@ fn wire_display_name(display_name: Option<&str>) -> Option<String> {
         .map(|s| truncate_utf16(s, MAX_APP_DISPLAY_NAME_LEN))
 }
 
-pub async fn run_sync_loop(config: ClientConfig) {
+pub async fn run_sync_loop(
+    config: ClientConfig,
+    offline: Arc<Mutex<OfflineState>>,
+    state_path: Option<PathBuf>,
+) {
     let wire_platform = wire_platform(platform::PLATFORM_NAME);
     let ws_endpoint = build_ws_endpoint(&config, wire_platform);
     let mut last_app = String::new();
-    let mut last_active_ts = std::time::Instant::now();
     // Lives across reconnects so the LOCK_FAILED rate limit holds.
     let mut lock_verifier = LockVerifier::new();
 
@@ -110,28 +116,30 @@ pub async fn run_sync_loop(config: ClientConfig) {
                 info!("Connected successfully to server!");
                 let (mut write, mut read) = ws_stream.split();
 
-                let mut interval = tokio::time::interval(Duration::from_secs(config.heartbeat_interval_secs));
-                let mut last_tick_ts = std::time::Instant::now();
-                let mut last_rx_ts = std::time::Instant::now();
-                last_active_ts = std::time::Instant::now();
+                let mut interval =
+                    tokio::time::interval(Duration::from_secs(config.heartbeat_interval_secs.max(1)));
+                let mut last_tick_ts = Instant::now();
+                let mut last_ack_ts = Instant::now();
 
                 loop {
                     tokio::select! {
                         _ = interval.tick() => {
-                            let now = std::time::Instant::now();
+                            let now = Instant::now();
 
                             // 1. Detect system sleep / modern standby resume gap
                             let gap = now.duration_since(last_tick_ts);
-                            if gap > Duration::from_secs(config.heartbeat_interval_secs * 3) {
+                            if gap > Duration::from_secs(config.heartbeat_interval_secs.max(1) * 3) {
                                 warn!("System resume/sleep detected (gap: {:?}). Cycling WebSocket connection...", gap);
-                                last_active_ts = now;
+                                if let Ok(mut guard) = offline.lock() {
+                                    guard.reset_active_clock(now);
+                                }
                                 last_tick_ts = now;
                                 break;
                             }
                             last_tick_ts = now;
 
-                            // 2. Check connection liveness (dead socket watchdog after sleep/network drop)
-                            if now.duration_since(last_rx_ts) > Duration::from_secs(15) {
+                            // 2. Check connection liveness (dead/silent socket watchdog)
+                            if now.duration_since(last_ack_ts) > Duration::from_secs(15) {
                                 warn!("No server ACK received in 15 seconds. Socket dead, reconnecting...");
                                 break;
                             }
@@ -140,16 +148,26 @@ pub async fn run_sync_loop(config: ClientConfig) {
                             let idle_secs = platform::idle_seconds();
                             // Idle after 2 minutes of no input, or immediately while the desktop is locked.
                             let is_idle = counts_as_idle(idle_secs, platform::is_locked());
-
-                            // 3. Compute active delta capped to maximum 2x interval to prevent sleep spikes
-                            let raw_delta = if !is_idle {
-                                now.duration_since(last_active_ts).as_secs()
-                            } else {
-                                0
-                            };
-                            let elapsed_delta = raw_delta.min(config.heartbeat_interval_secs * 2);
-                            last_active_ts = now;
                             last_app = fg_info.app_id.clone();
+
+                            // 3. Claim active delta (zero while offline) and attach any pending offline report
+                            let now_utc_ms = offline::now_utc_ms();
+                            let (prepared, save_snapshot) = {
+                                let mut guard = match offline.lock() {
+                                    Ok(g) => g,
+                                    Err(poisoned) => poisoned.into_inner(),
+                                };
+                                let prep = guard.prepare_heartbeat(now, now_utc_ms, is_idle);
+                                let snap = if state_path.is_some() {
+                                    guard.take_save_snapshot(now)
+                                } else {
+                                    None
+                                };
+                                (prep, snap)
+                            };
+                            if let (Some(path), Some(snap)) = (state_path.as_deref(), save_snapshot) {
+                                offline::save_state_file(path, &snap);
+                            }
 
                             // 4. Send Heartbeat
                             let utc_offset_minutes = chrono::Local::now().offset().local_minus_utc() / 60;
@@ -161,13 +179,14 @@ pub async fn run_sync_loop(config: ClientConfig) {
                                 window_title: fg_info.window_title.clone(),
                                 is_idle,
                                 idle_seconds: idle_secs,
-                                elapsed_active_delta_seconds: elapsed_delta,
+                                elapsed_active_delta_seconds: prepared.elapsed_active_delta_seconds,
                                 utc_offset_minutes,
                                 auto_update: config.auto_update,
                                 version: client_version.clone(),
                                 binary_hash: binary_hash.clone(),
                                 platform: wire_platform.map(str::to_string),
                                 app_display_name: wire_display_name(fg_info.display_name.as_deref()),
+                                offline_report: prepared.offline_report,
                             };
 
                             if let Ok(json_str) = serde_json::to_string(&heartbeat) {
@@ -197,8 +216,17 @@ pub async fn run_sync_loop(config: ClientConfig) {
                         msg = read.next() => {
                             match msg {
                                 Some(Ok(Message::Text(text))) => {
-                                    last_rx_ts = std::time::Instant::now();
-                                    if let Some(reply) = handle_server_message(&text, &last_app, &mut lock_verifier).await {
+                                    let (reply, valid_ack) = handle_server_message(
+                                        &text,
+                                        &last_app,
+                                        &mut lock_verifier,
+                                        &offline,
+                                        state_path.as_deref(),
+                                    ).await;
+                                    if valid_ack {
+                                        last_ack_ts = Instant::now();
+                                    }
+                                    if let Some(reply) = reply {
                                         if let Err(e) = write.send(Message::Text(reply)).await {
                                             error!("Failed to send message: {}", e);
                                             break;
@@ -206,12 +234,9 @@ pub async fn run_sync_loop(config: ClientConfig) {
                                     }
                                 }
                                 Some(Ok(Message::Ping(ping_data))) => {
-                                    last_rx_ts = std::time::Instant::now();
                                     let _ = write.send(Message::Pong(ping_data)).await;
                                 }
-                                Some(Ok(Message::Pong(_))) => {
-                                    last_rx_ts = std::time::Instant::now();
-                                }
+                                Some(Ok(Message::Pong(_))) => {}
                                 Some(Ok(Message::Close(_))) => {
                                     warn!("Server closed WebSocket connection.");
                                     break;
@@ -276,10 +301,56 @@ fn request_lock(verifier: &mut LockVerifier) -> Option<String> {
     serde_json::to_string(&msg).ok()
 }
 
-/// Act on one server message. Returns a message to send back, if any.
-async fn handle_server_message(raw_text: &str, current_app: &str, verifier: &mut LockVerifier) -> Option<String> {
+/// Act on one server message. Returns `(reply_to_send, is_valid_heartbeat_ack)`.
+async fn handle_server_message(
+    raw_text: &str,
+    current_app: &str,
+    verifier: &mut LockVerifier,
+    offline: &Arc<Mutex<OfflineState>>,
+    state_path: Option<&Path>,
+) -> (Option<String>, bool) {
     let mut reply = None;
+    let mut valid_heartbeat_ack = false;
     if let Ok(server_msg) = serde_json::from_str::<ServerMessage>(raw_text) {
+        let is_heartbeat_ack =
+            server_msg.msg_type == "HEARTBEAT_ACK" && server_msg.decision.is_some();
+
+        // 0. Record valid HEARTBEAT_ACK and apply offlineReportAccepted + offlinePolicy
+        //    in one step (without holding the mutex across platform calls or disk I/O).
+        if is_heartbeat_ack {
+            valid_heartbeat_ack = true;
+            let accepted_id = match server_msg.offline_report_accepted {
+                Some(serde_json::Value::String(s)) => Some(s),
+                Some(serde_json::Value::Null) | None => None,
+                Some(_) => {
+                    warn!("Ignoring non-string offlineReportAccepted in HEARTBEAT_ACK");
+                    None
+                }
+            };
+            let now_mono = Instant::now();
+            let now_ms = offline::now_utc_ms();
+            let save_snapshot = {
+                let mut guard = match offline.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                guard.on_heartbeat_ack(
+                    now_mono,
+                    now_ms,
+                    server_msg.offline_policy,
+                    accepted_id.as_deref(),
+                );
+                if state_path.is_some() {
+                    guard.take_save_snapshot(now_mono)
+                } else {
+                    None
+                }
+            };
+            if let (Some(path), Some(snap)) = (state_path, save_snapshot) {
+                offline::save_state_file(path, &snap);
+            }
+        }
+
         // 1. Check Heartbeat Ack / Decision
         if let Some(decision) = server_msg.decision {
             if decision.should_warn {
@@ -343,7 +414,7 @@ async fn handle_server_message(raw_text: &str, current_app: &str, verifier: &mut
             }
         }
     }
-    reply
+    (reply, valid_heartbeat_ack)
 }
 
 #[cfg(test)]

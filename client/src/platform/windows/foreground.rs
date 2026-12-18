@@ -117,16 +117,16 @@ pub fn idle_seconds() -> u64 {
 /// WTSINFOEX_LEVEL1.SessionFlags value for a locked session (WTS_SESSIONSTATE_LOCK).
 const SESSION_FLAG_LOCKED: i64 = 0;
 
-/// True while this session's desktop is locked (lock screen showing, or the
+/// True while `session_id`'s desktop is locked (lock screen showing, or the
 /// session is switched out). Any failure reads as "not locked", so a broken
 /// query can never stop screen time from being counted.
-pub fn is_locked() -> bool {
+pub(crate) fn is_session_locked(session_id: u32) -> bool {
     unsafe {
         let mut buf = PWSTR::null();
         let mut bytes = 0u32;
         if WTSQuerySessionInformationW(
             WTS_CURRENT_SERVER_HANDLE,
-            WTS_CURRENT_SESSION,
+            session_id,
             WTSSessionInfoEx,
             &mut buf,
             &mut bytes,
@@ -147,4 +147,11 @@ pub fn is_locked() -> bool {
         WTSFreeMemory(buf.0 as *mut core::ffi::c_void);
         locked
     }
+}
+
+/// True while this session's desktop is locked (lock screen showing, or the
+/// session is switched out). Any failure reads as "not locked", so a broken
+/// query can never stop screen time from being counted.
+pub fn is_locked() -> bool {
+    is_session_locked(WTS_CURRENT_SESSION)
 }
