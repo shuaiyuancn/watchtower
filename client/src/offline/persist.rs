@@ -146,10 +146,9 @@ mod tests {
 
     #[test]
     fn resolve_state_path_places_state_next_to_config() {
-        assert_eq!(
-            resolve_state_path(Some(r"C:\ProgramData\Watchtower\config.json")),
-            PathBuf::from(r"C:\ProgramData\Watchtower\state.json")
-        );
+        let dir = env::temp_dir().join("watchtower-state-path-test");
+        let cfg = dir.join("config.json");
+        assert_eq!(resolve_state_path(cfg.to_str()), dir.join("state.json"));
         assert_eq!(
             resolve_state_path(Some("config.json")),
             PathBuf::from("state.json")
