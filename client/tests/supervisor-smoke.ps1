@@ -383,3 +383,6 @@ try {
         Remove-Item -Path $TestDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
+
+# query.exe and taskkill.exe leave a non-zero $LASTEXITCODE behind, which would fail the CI step.
+exit 0
