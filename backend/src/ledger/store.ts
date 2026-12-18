@@ -38,6 +38,7 @@ import {
   offsetMinutesToTimeZone
 } from './timezone.js';
 import { OverlapTracker } from './overlap.js';
+import { validateOfflineReport } from './offline-policy.js';
 import { escapeSlackText, notifySlack } from '../notify/slack.js';
 
 // Most app identifier -> display name labels remembered per device.
@@ -72,10 +73,12 @@ export class WatchtowerStore {
   private activeSessions: Map<string, ActiveSession> = new Map();
   private telemetryLogs: TelemetryEvent[] = [];
   private overlapTracker: OverlapTracker = new OverlapTracker();
+  private lastOfflineReportIds: Map<string, string> = new Map();
 
   private stmtUpsertChild!: StatementSync;
   private stmtDeleteChild!: StatementSync;
   private stmtUpsertDevice!: StatementSync;
+  private stmtUpdateDeviceOfflineReportId!: StatementSync;
   private stmtUpsertChildDailyUsage!: StatementSync;
   private stmtUpsertPolicy!: StatementSync;
   private stmtUpsertDailyUsage!: StatementSync;
@@ -104,6 +107,7 @@ export class WatchtowerStore {
     `);
 
     this.initTables();
+    this.migrateSchemaIfNeeded();
     this.initStatements();
     this.initSettings();
     this.migrateFromJsonIfNeeded(dir);
@@ -132,6 +136,7 @@ export class WatchtowerStore {
         platform TEXT NOT NULL DEFAULT 'windows',
         app_display_names TEXT NOT NULL DEFAULT '{}',
         last_utc_offset_minutes INTEGER,
+        last_offline_report_id TEXT,
         updated_at TEXT NOT NULL
       );
 
@@ -195,6 +200,13 @@ export class WatchtowerStore {
     `);
   }
 
+  private migrateSchemaIfNeeded(): void {
+    const cols = this.db.prepare('PRAGMA table_info(devices);').all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === 'last_offline_report_id')) {
+      this.db.exec('ALTER TABLE devices ADD COLUMN last_offline_report_id TEXT;');
+    }
+  }
+
   private initStatements(): void {
     this.stmtUpsertChild = this.db.prepare(`
       INSERT INTO children (id, data, updated_at)
@@ -209,15 +221,22 @@ export class WatchtowerStore {
     `);
 
     this.stmtUpsertDevice = this.db.prepare(`
-      INSERT INTO devices (device_id, child_id, manual_lock, platform, app_display_names, last_utc_offset_minutes, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO devices (device_id, child_id, manual_lock, platform, app_display_names, last_utc_offset_minutes, last_offline_report_id, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(device_id) DO UPDATE SET
         child_id = excluded.child_id,
         manual_lock = excluded.manual_lock,
         platform = excluded.platform,
         app_display_names = excluded.app_display_names,
         last_utc_offset_minutes = excluded.last_utc_offset_minutes,
+        last_offline_report_id = excluded.last_offline_report_id,
         updated_at = excluded.updated_at;
+    `);
+
+    this.stmtUpdateDeviceOfflineReportId = this.db.prepare(`
+      UPDATE devices
+      SET last_offline_report_id = ?, updated_at = ?
+      WHERE device_id = ?;
     `);
 
     this.stmtUpsertChildDailyUsage = this.db.prepare(`
@@ -542,6 +561,7 @@ export class WatchtowerStore {
           platform,
           JSON.stringify(appDisplayNames),
           devOffset,
+          null,
           nowIso
         );
       }
@@ -605,7 +625,7 @@ export class WatchtowerStore {
 
     // 2. Load devices
     const deviceRows = this.db.prepare(
-      'SELECT device_id, child_id, manual_lock, platform, app_display_names, last_utc_offset_minutes FROM devices;'
+      'SELECT device_id, child_id, manual_lock, platform, app_display_names, last_utc_offset_minutes, last_offline_report_id FROM devices;'
     ).all() as Array<{
       device_id: string;
       child_id: string | null;
@@ -613,6 +633,7 @@ export class WatchtowerStore {
       platform: string;
       app_display_names: string;
       last_utc_offset_minutes: number | null;
+      last_offline_report_id: string | null;
     }>;
     for (const row of deviceRows) {
       try {
@@ -629,6 +650,9 @@ export class WatchtowerStore {
             : {})
         };
         this.devices.set(row.device_id, device);
+        if (typeof row.last_offline_report_id === 'string' && row.last_offline_report_id) {
+          this.lastOfflineReportIds.set(row.device_id, row.last_offline_report_id);
+        }
       } catch (e) {
         console.error('Error parsing device from SQLite:', e);
       }
@@ -969,6 +993,7 @@ export class WatchtowerStore {
       device.platform,
       JSON.stringify(device.appDisplayNames || {}),
       typeof device.lastUtcOffsetMinutes === 'number' ? device.lastUtcOffsetMinutes : null,
+      this.lastOfflineReportIds.get(device.deviceId) ?? null,
       now
     );
     return device;
@@ -1152,6 +1177,100 @@ export class WatchtowerStore {
     );
   }
 
+  private applyOfflineReport(
+    deviceId: string,
+    child: Child | null,
+    rawReport: unknown,
+    nowMs: number,
+    resolveDate: (atMs: number) => string
+  ): string | undefined {
+    const validated = validateOfflineReport(rawReport, nowMs, resolveDate);
+    if (!validated) return undefined;
+    if (!validated.valid) return validated.id;
+
+    // Already accepted this report id from this device: do not double-count.
+    if (this.lastOfflineReportIds.get(deviceId) === validated.id) {
+      return validated.id;
+    }
+
+    const nowIso = new Date(nowMs).toISOString();
+    const deviceUpdates: Array<{ key: string; usage: DailyUsageSummary }> = [];
+    const childUpdates: Array<{ key: string; usage: ChildDailyUsageSummary }> = [];
+
+    for (const [date, seconds] of validated.byDate) {
+      if (seconds <= 0) continue;
+
+      const devKey = this.getUsageKey(deviceId, date);
+      const existingDev = this.dailyUsage.get(devKey);
+      const updatedDev: DailyUsageSummary = existingDev
+        ? { ...existingDev, totalActiveSeconds: existingDev.totalActiveSeconds + seconds }
+        : {
+            date,
+            deviceId,
+            totalActiveSeconds: seconds,
+            categorySeconds: emptyCategorySeconds(),
+            appSeconds: {}
+          };
+      deviceUpdates.push({ key: devKey, usage: updatedDev });
+
+      if (child) {
+        const childKey = this.getUsageKey(child.id, date);
+        const existingChild = this.childDailyUsage.get(childKey);
+        const updatedChild: ChildDailyUsageSummary = existingChild
+          ? { ...existingChild, totalActiveSeconds: existingChild.totalActiveSeconds + seconds }
+          : {
+              date,
+              childId: child.id,
+              totalActiveSeconds: seconds,
+              categorySeconds: emptyCategorySeconds(),
+              appSeconds: {}
+            };
+        childUpdates.push({ key: childKey, usage: updatedChild });
+      }
+    }
+
+    this.db.exec('BEGIN;');
+    try {
+      for (const { key, usage } of deviceUpdates) {
+        this.stmtUpsertDailyUsage.run(
+          key,
+          usage.deviceId,
+          usage.date,
+          usage.totalActiveSeconds,
+          JSON.stringify(usage.categorySeconds),
+          JSON.stringify(usage.appSeconds),
+          nowIso
+        );
+      }
+      for (const { key, usage } of childUpdates) {
+        this.stmtUpsertChildDailyUsage.run(
+          key,
+          usage.childId,
+          usage.date,
+          usage.totalActiveSeconds,
+          JSON.stringify(usage.categorySeconds),
+          JSON.stringify(usage.appSeconds),
+          nowIso
+        );
+      }
+      this.stmtUpdateDeviceOfflineReportId.run(validated.id, nowIso, deviceId);
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      throw err;
+    }
+
+    for (const { key, usage } of deviceUpdates) {
+      this.dailyUsage.set(key, usage);
+    }
+    for (const { key, usage } of childUpdates) {
+      this.childDailyUsage.set(key, usage);
+    }
+    this.lastOfflineReportIds.set(deviceId, validated.id);
+
+    return validated.id;
+  }
+
   public recordHeartbeat(payload: ClientHeartbeatPayload): {
     decision: EnforcementDecision;
     status: ScreenTimeStatus;
@@ -1161,6 +1280,9 @@ export class WatchtowerStore {
     childUsage: ChildDailyUsageSummary | null;
     childChanged: boolean;
     deviceChanged: boolean;
+    offlineReportAccepted?: string;
+    effectiveTimeZone: string;
+    nowMs: number;
   } {
     const nowMs = Date.now();
     const { device, isNew } = this.ensureDevice(payload.deviceId, payload.platform);
@@ -1191,6 +1313,7 @@ export class WatchtowerStore {
     // Linked devices follow their child's time zone; unlinked devices follow
     // their own reported UTC offset.
     const reportedOffsetMin = typeof payload.utcOffsetMinutes === 'number' ? payload.utcOffsetMinutes : 0;
+    const effectiveTimeZone = child ? child.timeZone : offsetMinutesToTimeZone(reportedOffsetMin);
     const localNow = child
       ? localDateForTimeZone(child.timeZone, nowMs)
       : new Date(nowMs + reportedOffsetMin * 60000);
@@ -1200,6 +1323,23 @@ export class WatchtowerStore {
       if (this.rolloverChildBonus(child, today)) {
         childChanged = true;
       }
+    }
+
+    // Apply any offline screen-time report BEFORE computing enforcement & status
+    // so the ACK immediately reflects the added time.
+    let offlineReportAccepted: string | undefined;
+    if (payload.offlineReport !== undefined) {
+      const resolveDate = (atMs: number) =>
+        child
+          ? localTodayForTimeZone(child.timeZone, atMs)
+          : new Date(atMs + reportedOffsetMin * 60000).toISOString().split('T')[0];
+      offlineReportAccepted = this.applyOfflineReport(
+        payload.deviceId,
+        child,
+        payload.offlineReport,
+        nowMs,
+        resolveDate
+      );
     }
 
     const deviceUsage = this.getDailyUsage(payload.deviceId, today);
@@ -1326,7 +1466,10 @@ export class WatchtowerStore {
       usage: deviceUsage,
       childUsage,
       childChanged,
-      deviceChanged
+      deviceChanged,
+      ...(offlineReportAccepted !== undefined ? { offlineReportAccepted } : {}),
+      effectiveTimeZone,
+      nowMs
     };
   }
 
@@ -1591,6 +1734,7 @@ export class WatchtowerStore {
     this.devices.delete(deviceId);
     this.activeSessions.delete(deviceId);
     this.lastActivityMap.delete(deviceId);
+    this.lastOfflineReportIds.delete(deviceId);
     for (const key of [...this.dailyUsage.keys()]) {
       if (this.dailyUsage.get(key)?.deviceId === deviceId) {
         this.dailyUsage.delete(key);

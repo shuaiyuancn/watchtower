@@ -21,7 +21,7 @@ Time a child spends on two or more devices at once. It counts once toward the ch
 _Avoid_: Concurrent time, double counting
 
 **Client**:
-The Watchtower program installed on a device, which reports activity and carries out the server's decisions.
+The Watchtower program installed on a device, which reports activity and carries out the server's decisions. It also caches a short offline schedule so it can enforce locks and count screen time while disconnected.
 _Avoid_: Daemon, agent, service
 
 **Platform**:

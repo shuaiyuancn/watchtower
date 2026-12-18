@@ -8,6 +8,7 @@ $ErrorActionPreference = 'Stop'
 $TestDir = 'C:\ProgramData\WatchtowerSupervisorSmoke'
 $TestExe = Join-Path $TestDir 'watchtower.exe'
 $TestConfig = Join-Path $TestDir 'config.json'
+$TestState = Join-Path $TestDir 'state.json'
 $SupervisorLog = Join-Path $TestDir 'supervisor.log'
 $ClientLog = Join-Path $TestDir 'client.log'
 $TaskName = 'WatchtowerSupervisorSmokeTest'
@@ -17,6 +18,66 @@ $StdUserPassword = "Wt!Smoke#2026$((Get-Random -Minimum 1000 -Maximum 9999))"
 $wsListener = $null
 $wsRunspace = $null
 $wsAsync = $null
+$wsErrLog = $null
+
+function Write-Utf8NoBom {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path,
+        [Parameter(Mandatory = $true)]
+        [string]$Content
+    )
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($Path, $Content, $utf8NoBom)
+}
+
+function Get-SessionLockState {
+    param([int]$SessionId)
+    $logonUi = @(Get-CimInstance Win32_Process -Filter "Name = 'LogonUI.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { [int]$_.SessionId -eq $SessionId })
+    if ($logonUi.Count -gt 0) {
+        return "locked (LogonUI.exe PID=$($logonUi[0].ProcessId) running in session $SessionId)"
+    }
+    $qsLines = @(query session 2>&1)
+    $discLine = $qsLines | Where-Object { $_ -match "\b$SessionId\s+Disc\b" } | Select-Object -First 1
+    if ($discLine) {
+        return "disconnected (query session showed session $SessionId as Disc)"
+    }
+    return $null
+}
+
+function Stop-SupervisorAndWait {
+    param([int]$TimeoutSeconds = 10)
+    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    $stopDeadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ((Get-Date) -lt $stopDeadline) {
+        if (@(Get-SmokeProcesses).Count -eq 0) { break }
+        Start-Sleep -Milliseconds 500
+    }
+    $rem = @(Get-SmokeProcesses)
+    if ($rem.Count -ne 0) {
+        throw "Expected all Watchtower processes to stop with the supervisor task, but $($rem.Count) remained."
+    }
+}
+
+function Get-LogLinesSince {
+    param(
+        [string]$Path,
+        [int]$StartLine
+    )
+    if (-not (Test-Path -LiteralPath $Path)) {
+        return @()
+    }
+    try {
+        $all = @(Get-Content -LiteralPath $Path -ErrorAction Stop)
+        if ($StartLine -ge $all.Count) {
+            return @()
+        }
+        return @($all[$StartLine..($all.Count - 1)])
+    } catch {
+        return @()
+    }
+}
 
 function Get-SmokeProcesses {
     Get-CimInstance Win32_Process -Filter "Name = 'watchtower.exe'" -ErrorAction SilentlyContinue |
@@ -121,7 +182,7 @@ try {
         auto_update             = $false
         heartbeat_interval_secs = 3
     } | ConvertTo-Json -Depth 4
-    Set-Content -Path $TestConfig -Value $configJson -Encoding ASCII -Force
+    Write-Utf8NoBom -Path $TestConfig -Content $configJson
 
     $action = New-ScheduledTaskAction -Execute $TestExe -Argument "--supervise --user-sid $currentSid --config `"$TestConfig`""
     $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
@@ -243,24 +304,99 @@ try {
 
     # 4. Stop the supervisor task and verify both supervisor and managed client exit.
     Write-Host "Stopping scheduled task $TaskName..."
-    Stop-ScheduledTask -TaskName $TaskName
+    Stop-SupervisorAndWait -TimeoutSeconds 10
+    Write-Details
 
-    $stopDeadline = (Get-Date).AddSeconds(10)
-    while ((Get-Date) -lt $stopDeadline) {
-        if (@(Get-SmokeProcesses).Count -eq 0) { break }
+    $checkSummary = [System.Collections.Generic.List[string]]::new()
+    $checkSummary.Add("Managed SYSTEM client spawn in session $targetSessionId : PROVED")
+    $checkSummary.Add("Supervisor respawn after admin kill : PROVED")
+    $checkSummary.Add("Standard user taskkill Access Denied : PROVED")
+    $checkSummary.Add("Clean shutdown when supervisor stops : PROVED")
+
+    # A session that is already locked or disconnected would make lock checks pass on their own.
+    $preLockState = Get-SessionLockState -SessionId $targetSessionId
+    if ($preLockState) {
+        Write-Host "::warning::Session $targetSessionId was already $preLockState, so neither the offline nor the online lock check proves a real lock on this runner."
+        $checkSummary.Add("Offline lock check : SKIPPED (session already $preLockState)")
+        $checkSummary.Add("Online lock check : SKIPPED (session already $preLockState)")
+        Write-Host '--- Smoke test summary ---'
+        foreach ($line in $checkSummary) { Write-Host "  $line" }
+        return
+    }
+
+    # 5a. Offline lock check (before the online lock check, while session is unlocked).
+    #     Write state.json with a far-future curfew covering now next to a config
+    #     pointing at the unreachable port ws://127.0.0.1:9/ws/client, start the
+    #     supervisor, and require the session to lock or disconnect within 45 seconds.
+    $offlineConfigJson = @{
+        server_url              = 'ws://127.0.0.1:9/ws/client'
+        device_id               = 'ci-supervisor-smoke'
+        auto_update             = $false
+        heartbeat_interval_secs = 3
+    } | ConvertTo-Json -Depth 4
+    Write-Utf8NoBom -Path $TestConfig -Content $offlineConfigJson
+
+    $nowUtcMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $curfewFromMs = $nowUtcMs - 60000
+    $curfewUntilMs = $nowUtcMs + (7L * 24 * 60 * 60 * 1000)
+    $stateJson = @{
+        policy = @{
+            generatedAt = $curfewFromMs
+            expiresAt   = $curfewUntilMs
+            locked      = $null
+            curfews     = @(
+                @{
+                    from  = $curfewFromMs
+                    until = $curfewUntilMs
+                }
+            )
+            days        = @(
+                @{
+                    from             = $curfewFromMs
+                    until            = $curfewUntilMs
+                    remainingSeconds = $null
+                }
+            )
+        }
+        pendingDays   = @()
+        pendingReport = $null
+    } | ConvertTo-Json -Depth 6
+    Write-Utf8NoBom -Path $TestState -Content $stateJson
+
+    $offlineLogStart = if (Test-Path -LiteralPath $ClientLog) { @(Get-Content -LiteralPath $ClientLog -ErrorAction SilentlyContinue).Count } else { 0 }
+
+    Write-Host "Starting supervisor task $TaskName for offline lock check (unreachable server + curfew in state.json)..."
+    Start-ScheduledTask -TaskName $TaskName
+
+    $offlineLockOutcome = $null
+    $offlineDeadline = (Get-Date).AddSeconds(45)
+    while ((Get-Date) -lt $offlineDeadline) {
+        $offlineLockOutcome = Get-SessionLockState -SessionId $targetSessionId
+        if ($offlineLockOutcome) { break }
         Start-Sleep -Milliseconds 500
     }
 
     Write-Details
+    Stop-SupervisorAndWait -TimeoutSeconds 10
 
-    $remaining = @(Get-SmokeProcesses)
-    if ($remaining.Count -ne 0) {
-        throw "Expected all Watchtower processes to stop with the supervisor task, but $($remaining.Count) remained."
+    if (-not $offlineLockOutcome) {
+        throw "Offline lock check failed: session $targetSessionId did not lock (LogonUI.exe) or disconnect (Disc) within 45 seconds with unreachable server and active curfew in state.json."
     }
 
-    # 5. Lock check (final check, only when the runner has an interactive session).
-    #    Serve a local WebSocket that answers every heartbeat with shouldLogoffUser=true,
-    #    restart the supervisor pointing at it, and confirm session locks or disconnects.
+    $offlineLogLines = Get-LogLinesSince -Path $ClientLog -StartLine $offlineLogStart
+    $offlineLogMatched = @($offlineLogLines | Where-Object { $_ -match 'Offline enforcement: lock due' }).Count -gt 0
+    if (-not $offlineLogMatched) {
+        throw "Offline lock check failed: session $targetSessionId was $offlineLockOutcome, but client.log has no 'Offline enforcement: lock due' line, so something else locked it."
+    }
+    Write-Host "Offline lock check passed: session $targetSessionId was $offlineLockOutcome, and client.log shows the offline lock."
+    $checkSummary.Add("Offline lock check : PROVED real session lock ($offlineLockOutcome) from the offline schedule")
+
+    Remove-Item -LiteralPath $TestState -Force -ErrorAction SilentlyContinue
+
+    # 5b. Online lock check.
+    #     Serve a local WebSocket that answers every heartbeat with shouldLogoffUser=true,
+    #     restart the supervisor pointing at it, and confirm session lock (if unlocked)
+    #     or online lock enforcement in client.log (if session stayed locked from 5a).
     $tcp = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
     $tcp.Start()
     $lockPort = $tcp.LocalEndpoint.Port
@@ -319,48 +455,56 @@ try {
         auto_update             = $false
         heartbeat_interval_secs = 3
     } | ConvertTo-Json -Depth 4
-    Set-Content -Path $TestConfig -Value $lockConfigJson -Encoding ASCII -Force
+    Write-Utf8NoBom -Path $TestConfig -Content $lockConfigJson
 
-    # A session that is already locked or disconnected would make the check below pass on its own.
-    $alreadyLocked = @(Get-CimInstance Win32_Process -Filter "Name = 'LogonUI.exe'" | Where-Object { [int]$_.SessionId -eq $targetSessionId }).Count -gt 0
-    $alreadyDisc = @(query session 2>&1 | Where-Object { $_ -match "\b$targetSessionId\s+Disc\b" }).Count -gt 0
-    if ($alreadyLocked -or $alreadyDisc) {
-        Write-Host "::warning::Session $targetSessionId was already locked or disconnected, so the lock check proves nothing on this runner."
-        return
-    }
+    $onlinePreLockState = Get-SessionLockState -SessionId $targetSessionId
+    $onlineLogStart = if (Test-Path -LiteralPath $ClientLog) { @(Get-Content -LiteralPath $ClientLog -ErrorAction SilentlyContinue).Count } else { 0 }
 
     Write-Host "Starting supervisor task $TaskName against local lock WebSocket on port $lockPort..."
     Start-ScheduledTask -TaskName $TaskName
 
-    $lockOutcome = $null
-    $lockDeadline = (Get-Date).AddSeconds(30)
-    while ((Get-Date) -lt $lockDeadline) {
-        $logonUi = @(Get-CimInstance Win32_Process -Filter "Name = 'LogonUI.exe'" -ErrorAction SilentlyContinue |
-            Where-Object { [int]$_.SessionId -eq $targetSessionId })
-        if ($logonUi.Count -gt 0) {
-            $lockOutcome = "locked (LogonUI.exe PID=$($logonUi[0].ProcessId) running in session $targetSessionId)"
-            break
+    if (-not $onlinePreLockState) {
+        $lockOutcome = $null
+        $lockDeadline = (Get-Date).AddSeconds(30)
+        while ((Get-Date) -lt $lockDeadline) {
+            $lockOutcome = Get-SessionLockState -SessionId $targetSessionId
+            if ($lockOutcome) { break }
+            Start-Sleep -Milliseconds 500
         }
-        $qsLines = @(query session 2>&1)
-        $discLine = $qsLines | Where-Object { $_ -match "\b$targetSessionId\s+Disc\b" } | Select-Object -First 1
-        if ($discLine) {
-            $lockOutcome = "disconnected (query session showed session $targetSessionId as Disc)"
-            break
+
+        Write-Details
+
+        if (-not $lockOutcome) {
+            throw "Session $targetSessionId did not lock (LogonUI.exe) or disconnect (Disc) within 30 seconds of shouldLogoffUser=true."
         }
-        Start-Sleep -Milliseconds 500
+
+        Write-Host "Online lock check passed: session $targetSessionId was $lockOutcome."
+        $checkSummary.Add("Online lock check : PROVED real session lock ($lockOutcome)")
+    } else {
+        Write-Host "Session $targetSessionId remained $onlinePreLockState after the offline lock check (runner cannot unlock); verifying online lock dispatch via client.log."
+        $onlineLogMatched = $false
+        $lockDeadline = (Get-Date).AddSeconds(30)
+        while ((Get-Date) -lt $lockDeadline) {
+            $newLines = Get-LogLinesSince -Path $ClientLog -StartLine $onlineLogStart
+            if (@($newLines | Where-Object { $_ -match 'Enforcement: Daily limit or curfew reached\. Locking workstation!' }).Count -gt 0) {
+                $onlineLogMatched = $true
+                break
+            }
+            Start-Sleep -Milliseconds 500
+        }
+
+        Write-Details
+
+        if (-not $onlineLogMatched) {
+            throw "Online lock check failed: managed client did not log online lock enforcement within 30 seconds of shouldLogoffUser=true."
+        }
+
+        Write-Host "Online lock check passed (log-verified): managed client connected to local WebSocket and logged online lock enforcement."
+        $checkSummary.Add("Online lock check : PROVED WebSocket connection and online lock enforcement log (OS lock transition already consumed by offline lock check; runner cannot unlock)")
     }
 
-    Write-Details
-    if (Test-Path $wsErrLog) {
-        Write-Host '--- lock WebSocket server errors ---'
-        Get-Content $wsErrLog | ForEach-Object { Write-Host "  $_" }
-    }
-
-    if (-not $lockOutcome) {
-        throw "Session $targetSessionId did not lock (LogonUI.exe) or disconnect (Disc) within 30 seconds of shouldLogoffUser=true."
-    }
-
-    Write-Host "Lock check passed: session $targetSessionId was $lockOutcome."
+    Write-Host '--- Smoke test summary ---'
+    foreach ($line in $checkSummary) { Write-Host "  $line" }
     Write-Host 'Supervisor smoke test passed.'
 } finally {
     if ($wsListener) {
@@ -382,7 +526,10 @@ try {
     if (Test-Path $TestDir) {
         Remove-Item -Path $TestDir -Recurse -Force -ErrorAction SilentlyContinue
     }
+    if ($wsErrLog -and (Test-Path $wsErrLog)) {
+        Write-Host '--- lock WebSocket server errors ---'
+        Get-Content $wsErrLog | ForEach-Object { Write-Host "  $_" }
+    }
+    # query.exe and taskkill.exe leave a non-zero exit code behind, which would fail the CI step after a pass.
+    $global:LASTEXITCODE = 0
 }
-
-# query.exe and taskkill.exe leave a non-zero $LASTEXITCODE behind, which would fail the CI step.
-exit 0

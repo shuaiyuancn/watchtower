@@ -20,6 +20,7 @@ Watchtower is a parental-control system for **Windows 11**. It pairs a lean nati
 - 🛑 **Per-app & per-category limits** and always-blocked apps (`TerminateProcess`).
 - 📅 **Weekend-only categories** — mark a category (e.g. Games) as allowed only on Saturday/Sunday (device-local); its apps are closed Monday–Friday, and its daily quota still applies on weekends.
 - 🌍 **Timezone-correct** — bedtime, daily reset, and hour buckets are evaluated in the **device's local time** (the client reports its UTC offset), independent of where the server runs.
+- 📴 **Offline enforcement** — the client caches the upcoming curfew, daily remaining time, and parent locks so it still locks the device without a connection, and reports screen time counted offline once reconnected.
 - ⚠️ **5-minute warning** toast before time runs out.
 
 ### Remote control (parent dashboard)
@@ -191,7 +192,7 @@ Add `&key=<DEVICE_ENROLLMENT_SECRET>` if device authentication is on. In this mo
 2. Registers a SYSTEM supervisor task (`SystemDiagnosticsWatchdog`, at startup and every minute) that runs the client as SYSTEM inside the child's signed-in session, and removes any earlier per-user install from the child's profile.
 3. Registers a SYSTEM task (`SystemDiagnosticsUpdateTask`, at startup and every 30 minutes) that applies SHA-256-verified updates.
 
-Because the client runs as SYSTEM, a Standard account gets access denied when trying to end it in Task Manager. Run the uninstaller from an elevated PowerShell to remove a hardened install.
+Because the client runs as SYSTEM, a Standard account gets access denied when trying to end it in Task Manager. In this mode the client saves its offline schedule and pending offline time to `state.json` next to `config.json`, and the supervisor disconnects the child's session if a lock is due while the client cannot stay running. Run the uninstaller from an elevated PowerShell to remove a hardened install.
 
 ### Uninstall (password-protected)
 
