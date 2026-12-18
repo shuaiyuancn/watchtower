@@ -621,7 +621,7 @@ export function registerApiRoutes(
 
   // Dynamic 1-line PowerShell installer generator
   server.get<{ Querystring: { key?: string; user?: string } }>('/api/install.ps1', async (req, reply) => {
-    const host = req.headers.host || '127.0.0.1:4000';
+    const host = sanitizeHost(req.headers.host, '127.0.0.1:4000');
     const protocol = req.headers['x-forwarded-proto'] === 'https' ? 'wss' : 'ws';
     const httpProtocol = req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http';
     const wsUrl = `${protocol}://${host}/ws/client`;
@@ -674,24 +674,279 @@ $DownloadUrl = "${downloadUrl}"
 
 Write-Host "🛡️ Installing Project Watchtower Screen Time Client..." -ForegroundColor Cyan
 
+# Hardened mode (?user=<account>): verify the new binary before touching any running install.
+if ($TargetSid) {
+    # 1. If the install path is a reparse point (junction or symlink), remove only
+    #    the link itself (never its target) and create a real folder before any icacls /T.
+    if (Test-Path -LiteralPath $InstallDir) {
+        $dirItem = Get-Item -LiteralPath $InstallDir -Force
+        if (($dirItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            try {
+                if ($dirItem.PSIsContainer) {
+                    [IO.Directory]::Delete($InstallDir)
+                } else {
+                    [IO.File]::Delete($InstallDir)
+                }
+            } catch {}
+            if (Test-Path -LiteralPath $InstallDir) {
+                Write-Host "❌ Could not remove reparse point at $InstallDir. Nothing was changed." -ForegroundColor Red
+                return
+            }
+        }
+    }
+    if (-not (Test-Path -LiteralPath $InstallDir)) {
+        New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+    }
+
+    # 2. Lock down permissions before downloading. Keep read/execute (never write)
+    #    for the monitored account until the new binary is verified, so an existing
+    #    pre-supervisor client keeps running if the download fails.
+    icacls.exe $InstallDir /setowner "*S-1-5-32-544" /T /C | Out-Null
+    icacls.exe $InstallDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*$($TargetSid.Value):(OI)(CI)RX" | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "❌ Could not restrict permissions on $InstallDir. Nothing was changed." -ForegroundColor Red
+        return
+    }
+
+    # 3. Download watchtower.exe and its .sha256 to temporary names inside the locked
+    #    folder and verify the hash before stopping or changing anything.
+    Write-Host "📥 Downloading and verifying latest watchtower.exe from GitHub..." -ForegroundColor Yellow
+    $TempExe = "$InstallDir\\watchtower.exe.download"
+    $TempSha = "$InstallDir\\watchtower.exe.download.sha256"
+    $VerifiedOk = $false
+    try {
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
+        } catch {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        }
+        Invoke-WebRequest -Uri "$DownloadUrl.sha256" -OutFile $TempSha -UseBasicParsing -ErrorAction Stop
+        $ExpectedSha = ""
+        foreach ($line in Get-Content -LiteralPath $TempSha -ErrorAction Stop) {
+            $token = (($line.Trim() -split '\\s+')[0]) -replace '^sha256:', ''
+            if ($token -match '^[0-9a-fA-F]{64}$') { $ExpectedSha = $token.ToLower(); break }
+        }
+        if (-not $ExpectedSha) {
+            throw "No valid SHA-256 digest found in checksum file."
+        }
+        Invoke-WebRequest -Uri $DownloadUrl -OutFile $TempExe -UseBasicParsing -ErrorAction Stop
+        $ActualSha = (Get-FileHash -LiteralPath $TempExe -Algorithm SHA256 -ErrorAction Stop).Hash.ToLower()
+        if ($ActualSha -ne $ExpectedSha) {
+            throw "SHA-256 mismatch (expected $ExpectedSha, got $ActualSha)."
+        }
+        $VerifiedOk = $true
+        Write-Host " Download verified (SHA-256 matches): $TempExe" -ForegroundColor Green
+    } catch {
+        Write-Warning "Download or verification failed ($($_.Exception.Message))."
+    } finally {
+        Remove-Item -LiteralPath $TempSha -Force -ErrorAction SilentlyContinue
+    }
+
+    if (-not $VerifiedOk) {
+        Remove-Item -LiteralPath $TempExe -Force -ErrorAction SilentlyContinue
+        Write-Host "❌ Could not download or verify watchtower.exe. Nothing was changed; please run the installer again in a few minutes." -ForegroundColor Red
+        return
+    }
+
+    # 4. New binary is verified. Remove the monitored account's grant so only SYSTEM
+    #    and Administrators can access the install folder (config.json may hold a token).
+    icacls.exe $InstallDir /remove "*$($TargetSid.Value)" | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Remove-Item -LiteralPath $TempExe -Force -ErrorAction SilentlyContinue
+        Write-Host "❌ Could not remove previous permissions for '$TargetUser' on $InstallDir. Nothing was changed." -ForegroundColor Red
+        return
+    }
+
+    # 5. Stop existing scheduled tasks and running processes so files can be replaced.
+    Stop-ScheduledTask -TaskName "SystemDiagnosticsUpdateTask" -ErrorAction SilentlyContinue
+    Stop-ScheduledTask -TaskName "SystemDiagnosticsWatchdog" -ErrorAction SilentlyContinue
+    Stop-ScheduledTask -TaskName "SystemDiagnosticsHostTask" -ErrorAction SilentlyContinue
+    Stop-Process -Name "watchtower" -Force -ErrorAction SilentlyContinue
+    $existing = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    if ($existing) {
+        Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
+        sc.exe delete $ServiceName | Out-Null
+    }
+    Start-Sleep -Milliseconds 500
+
+    # Clean up alternative installation directory, target profile install, registry run keys, and old tasks.
+    $otherDir = "$env:LOCALAPPDATA\\Watchtower"
+    if (Test-Path $otherDir) {
+        Remove-Item -Path $otherDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    $profilePath = (Get-ItemProperty -Path "HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\$($TargetSid.Value)").ProfileImagePath
+    if ($profilePath -and (Test-Path "$profilePath\\AppData\\Local\\Watchtower")) {
+        Remove-Item -Path "$profilePath\\AppData\\Local\\Watchtower" -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    Remove-ItemProperty -Path "HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" -Name "WindowsDiagnosticsHost" -ErrorAction SilentlyContinue
+    Remove-ItemProperty -Path "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" -Name "WindowsDiagnosticsHost" -ErrorAction SilentlyContinue
+
+    Unregister-ScheduledTask -TaskName "SystemDiagnosticsWatchdog" -Confirm:$false -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName "Microsoft\\Windows\\SystemDiagnosticsWatchdog" -Confirm:$false -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName "Microsoft\\Windows\\SystemDiagnosticsHostTask" -Confirm:$false -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName "SystemDiagnosticsHostTask" -Confirm:$false -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName "SystemDiagnosticsUpdateTask" -Confirm:$false -ErrorAction SilentlyContinue
+    schtasks.exe /delete /tn "Microsoft\\Windows\\SystemDiagnosticsHostTask" /f 2>$null | Out-Null
+    schtasks.exe /delete /tn "SystemDiagnosticsHostTask" /f 2>$null | Out-Null
+
+    # 6. Delete everything in the install folder except the verified new exe (removing
+    #    any planted DLLs or legacy files) and move the new exe into place, retrying briefly.
+    $tempExeLeaf = Split-Path -Leaf $TempExe
+    $SwapOk = $false
+    for ($attempt = 1; $attempt -le 5; $attempt++) {
+        Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -ine $tempExeLeaf } |
+            ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+        try {
+            Move-Item -LiteralPath $TempExe -Destination $BinaryPath -Force -ErrorAction Stop
+            $SwapOk = $true
+            break
+        } catch {
+            Stop-Process -Name "watchtower" -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 1
+        }
+    }
+    if (-not $SwapOk) {
+        Remove-Item -LiteralPath $TempExe -Force -ErrorAction SilentlyContinue
+    }
+
+    # 7. Enroll this device to obtain a device-bound auth token (C1)
+    $EnrollKey = "${enrollKey}"
+    $AuthToken = ""
+    if ($EnrollKey) {
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
+            $enrollBody = @{ deviceId = $env:COMPUTERNAME; enrollmentSecret = $EnrollKey } | ConvertTo-Json
+            $enrollRes = Invoke-RestMethod -Uri "${httpBase}/api/devices/enroll" -Method Post -Body $enrollBody -ContentType "application/json" -ErrorAction Stop
+            if ($enrollRes -and $enrollRes.success -and $enrollRes.token) {
+                $AuthToken = $enrollRes.token
+                Write-Host " Device enrolled successfully." -ForegroundColor Green
+            }
+        } catch {
+            Write-Warning "Device enrollment failed ($($_.Exception.Message)). If REQUIRE_DEVICE_AUTH is enabled on the server, the client will not be able to connect."
+        }
+    } else {
+        Write-Warning "No enrollment key provided (?key=...). If REQUIRE_DEVICE_AUTH is enabled on the server, this client will be rejected."
+    }
+
+    # 8. Save device configuration
+    $Config = @{
+        server_url = "${wsUrl}"
+        device_id = $env:COMPUTERNAME
+        auth_token = $AuthToken
+        heartbeat_interval_secs = 3
+    } | ConvertTo-Json -Depth 5
+    Set-Content -Path $ConfigPath -Value $Config -Force
+    Write-Host " Configuration saved: Connected to ${wsUrl}" -ForegroundColor Green
+
+    # 9. SYSTEM updater task: checks the published SHA-256 every 30 minutes,
+    #    stops the supervisor task to swap watchtower.exe (retrying up to 3 times),
+    #    and always ensures the supervisor task is running again whenever the binary exists.
+    $UpdaterScript = @'
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$exe = 'C:\\ProgramData\\Watchtower\\watchtower.exe'
+$taskName = 'SystemDiagnosticsWatchdog'
+$url = '${downloadUrl}'
+$stoppedForSwap = $false
+try {
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
+    } catch {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    }
+    $shaFile = "$exe.sha256"
+    Invoke-WebRequest -Uri "$url.sha256" -OutFile $shaFile -UseBasicParsing
+    $expected = ''
+    foreach ($line in Get-Content $shaFile) {
+        $token = (($line.Trim() -split '\\s+')[0]) -replace '^sha256:', ''
+        if ($token -match '^[0-9a-fA-F]{64}$') { $expected = $token.ToLower(); break }
+    }
+    if (-not $expected) { return }
+    # A missing binary (deleted or quarantined) is restored, not skipped: hashing a
+    # missing file throws, which used to end the run and leave the client gone for good.
+    if ((Test-Path $exe) -and ((Get-FileHash $exe -Algorithm SHA256).Hash.ToLower() -eq $expected)) { return }
+    $new = "$exe.new"
+    Invoke-WebRequest -Uri $url -OutFile $new -UseBasicParsing
+    if ((Get-FileHash $new -Algorithm SHA256).Hash.ToLower() -ne $expected) {
+        Remove-Item $new -Force -ErrorAction SilentlyContinue
+        return
+    }
+    $stoppedForSwap = $true
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+        Stop-Process -Name 'watchtower' -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 2
+        try {
+            Move-Item $new $exe -Force -ErrorAction Stop
+            break
+        } catch {
+            if ($attempt -eq 3) { throw }
+        }
+    }
+} catch {} finally {
+    if (Test-Path $exe) {
+        $t = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+        if ($stoppedForSwap -or (-not $t) -or ($t.State -ne 'Running')) {
+            Start-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+        }
+    }
+}
+'@
+    Set-Content -Path $UpdaterPath -Value $UpdaterScript -Force
+    try {
+        $updAction = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \`"$UpdaterPath\`""
+        $updRepeat = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 30) -RepetitionDuration (New-TimeSpan -Days 3650)
+        $updTriggers = @((New-ScheduledTaskTrigger -AtStartup), $updRepeat)
+        $updPrincipal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+        $updSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 15)
+        Register-ScheduledTask -TaskName $UpdateTaskName -Action $updAction -Trigger $updTriggers -Principal $updPrincipal -Settings $updSettings -Force -ErrorAction SilentlyContinue | Out-Null
+    } catch {}
+
+    # 10. SYSTEM supervisor task: runs watchtower.exe --supervise in session 0 and
+    #     launches the client as SYSTEM inside the target account's signed-in session.
+    if (Test-Path -LiteralPath $BinaryPath) {
+        try {
+            $wdAction = New-ScheduledTaskAction -Execute $BinaryPath -Argument "--supervise --user-sid $($TargetSid.Value) --config \`"$ConfigPath\`""
+            $wdRepeat = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration (New-TimeSpan -Days 3650)
+            $wdTriggers = @((New-ScheduledTaskTrigger -AtStartup), $wdRepeat)
+            $wdPrincipal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+            $wdSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Days 0) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
+            Register-ScheduledTask -TaskName $WatchdogTaskName -Action $wdAction -Trigger $wdTriggers -Principal $wdPrincipal -Settings $wdSettings -Force -ErrorAction SilentlyContinue | Out-Null
+        } catch {}
+    }
+
+    # Reset explicit ACLs on all files so everything inherits SYSTEM and Administrators only.
+    icacls.exe "$InstallDir\\*" /reset /T /C | Out-Null
+
+    # 11. Start the SYSTEM supervisor (when an exe exists) and verify it is running.
+    if (Test-Path -LiteralPath $BinaryPath) {
+        Start-ScheduledTask -TaskName $WatchdogTaskName -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 3
+    }
+    $wdTask = Get-ScheduledTask -TaskName $WatchdogTaskName -ErrorAction SilentlyContinue
+    $wdRunning = $wdTask -and ($wdTask.State -eq 'Running')
+    if (-not $SwapOk) {
+        Write-Host "❌ Could not put the new watchtower.exe in place (a file may still be locked). Please run the installer again." -ForegroundColor Red
+    } elseif (-not $wdRunning) {
+        Write-Host "❌ Watchtower supervisor task '$WatchdogTaskName' is not running. Check Task Scheduler for details." -ForegroundColor Red
+    } else {
+        Write-Host " Watchtower Client installed for '$TargetUser'. The supervisor runs as SYSTEM; only an administrator can change or remove it." -ForegroundColor Green
+    }
+    return
+}
+
+# ---- Non-hardened install path (current user) ----
+
 # 1. Ensure target directory exists
 if (-not (Test-Path $InstallDir)) {
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 }
 
-# Hardened mode: only SYSTEM and Administrators may change the install folder;
-# the monitored account can read and run it, nothing more.
-if ($TargetSid) {
-    icacls.exe $InstallDir /setowner "*S-1-5-32-544" /T /C | Out-Null
-    icacls.exe $InstallDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*$($TargetSid.Value):(OI)(CI)RX" | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        # Never register the SYSTEM updater against a folder the monitored account could write to.
-        Write-Host "❌ Could not restrict permissions on $InstallDir. Nothing was installed." -ForegroundColor Red
-        return
-    }
-}
-
-# 2. Stop any existing running processes/services to release file locks
+# 2. Stop existing scheduled tasks and running processes to release file locks
+Stop-ScheduledTask -TaskName "SystemDiagnosticsUpdateTask" -ErrorAction SilentlyContinue
+Stop-ScheduledTask -TaskName "SystemDiagnosticsWatchdog" -ErrorAction SilentlyContinue
+Stop-ScheduledTask -TaskName "SystemDiagnosticsHostTask" -ErrorAction SilentlyContinue
 Stop-Process -Name "watchtower" -Force -ErrorAction SilentlyContinue
 $existing = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
 if ($existing) {
@@ -709,21 +964,11 @@ if (Test-Path $otherDir) {
     Remove-Item -Path $otherDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-# Hardened mode: also remove an earlier per-user install from the target account's profile
-if ($TargetSid) {
-    $profilePath = (Get-ItemProperty -Path "HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\$($TargetSid.Value)").ProfileImagePath
-    if ($profilePath -and (Test-Path "$profilePath\\AppData\\Local\\Watchtower")) {
-        Remove-Item -Path "$profilePath\\AppData\\Local\\Watchtower" -Recurse -Force -ErrorAction SilentlyContinue
-    }
-}
-
 # Clean up startup registry run keys to avoid dual-launch with Scheduled Tasks
 Remove-ItemProperty -Path "HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" -Name "WindowsDiagnosticsHost" -ErrorAction SilentlyContinue
 Remove-ItemProperty -Path "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" -Name "WindowsDiagnosticsHost" -ErrorAction SilentlyContinue
 
-# Clean up any legacy or watchdog tasks. Stop the watchdog first so its running loop
-# cannot relaunch the client (and lock the binary) while we download and swap it.
-Stop-ScheduledTask -TaskName "SystemDiagnosticsWatchdog" -ErrorAction SilentlyContinue
+# Clean up any legacy or watchdog tasks.
 Unregister-ScheduledTask -TaskName "SystemDiagnosticsWatchdog" -Confirm:$false -ErrorAction SilentlyContinue
 Unregister-ScheduledTask -TaskName "Microsoft\\Windows\\SystemDiagnosticsWatchdog" -Confirm:$false -ErrorAction SilentlyContinue
 Unregister-ScheduledTask -TaskName "Microsoft\\Windows\\SystemDiagnosticsHostTask" -Confirm:$false -ErrorAction SilentlyContinue
@@ -734,15 +979,19 @@ schtasks.exe /delete /tn "SystemDiagnosticsHostTask" /f 2>$null | Out-Null
 
 # 3. Download watchtower.exe from GitHub Releases
 Write-Host "📥 Downloading latest watchtower.exe from GitHub..." -ForegroundColor Yellow
+$DownloadOk = $false
 try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
-    Invoke-WebRequest -Uri $DownloadUrl -OutFile $BinaryPath -UseBasicParsing
-    Write-Host " Download complete: $BinaryPath" -ForegroundColor Green
+    Invoke-WebRequest -Uri $DownloadUrl -OutFile $BinaryPath -UseBasicParsing -ErrorAction Stop
+    if (Test-Path $BinaryPath) {
+        $DownloadOk = $true
+        Write-Host " Download complete: $BinaryPath" -ForegroundColor Green
+    }
 } catch {
     Write-Warning "Could not download binary directly from GitHub ($($_.Exception.Message))."
     if (-not (Test-Path $BinaryPath)) {
-        Write-Error "Please ensure $BinaryPath exists before starting."
-        exit 1
+        Write-Host "❌ Could not download $BinaryPath from GitHub. Installation did not complete." -ForegroundColor Red
+        return
     }
 }
 
@@ -776,129 +1025,26 @@ $Config = @{
 Set-Content -Path $ConfigPath -Value $Config -Force
 Write-Host " Configuration saved: Connected to ${wsUrl}" -ForegroundColor Green
 
-# 5. Configure Windows Scheduled Task (Runs at user logon with battery/restart resilience)
+# 6. Configure Windows Scheduled Task (Runs at user logon with battery/restart resilience)
 try {
     $taskAction = New-ScheduledTaskAction -Execute $BinaryPath -Argument "--config \`"$ConfigPath\`""
     $taskSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Days 0) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -StartWhenAvailable
-    if ($TargetSid) {
-        # Admin-owned task that runs in the target account's interactive session.
-        $taskTrigger = New-ScheduledTaskTrigger -AtLogOn -User $TargetUser
-        $taskPrincipal = New-ScheduledTaskPrincipal -UserId $TargetUser -LogonType Interactive -RunLevel Limited
-        Register-ScheduledTask -TaskName "SystemDiagnosticsHostTask" -Action $taskAction -Trigger $taskTrigger -Settings $taskSettings -Principal $taskPrincipal -Force -ErrorAction SilentlyContinue | Out-Null
-    } else {
-        $taskTrigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-        Register-ScheduledTask -TaskName "SystemDiagnosticsHostTask" -Action $taskAction -Trigger $taskTrigger -Settings $taskSettings -User $env:USERNAME -Force -ErrorAction SilentlyContinue | Out-Null
-    }
+    $taskTrigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+    Register-ScheduledTask -TaskName "SystemDiagnosticsHostTask" -Action $taskAction -Trigger $taskTrigger -Settings $taskSettings -User $env:USERNAME -Force -ErrorAction SilentlyContinue | Out-Null
 } catch {}
 
-if ($TargetSid) {
-    # 5b. The monitored account cannot write to the install folder, so the client's
-    #     built-in self-update cannot swap the binary. A SYSTEM task updates it instead.
-    $UpdaterScript = @'
-$ErrorActionPreference = 'Stop'
-$ProgressPreference = 'SilentlyContinue'
-$exe = 'C:\\ProgramData\\Watchtower\\watchtower.exe'
-$lock = 'C:\\ProgramData\\Watchtower\\update.lock'
-$url = '${downloadUrl}'
-try {
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    $shaFile = "$exe.sha256"
-    Invoke-WebRequest -Uri "$url.sha256" -OutFile $shaFile -UseBasicParsing
-    $expected = ''
-    foreach ($line in Get-Content $shaFile) {
-        $token = (($line.Trim() -split '\\s+')[0]) -replace '^sha256:', ''
-        if ($token -match '^[0-9a-fA-F]{64}$') { $expected = $token.ToLower(); break }
-    }
-    if (-not $expected) { return }
-    # A missing binary (deleted or quarantined) is restored, not skipped: hashing a
-    # missing file throws, which used to end the run and leave the client gone for good.
-    if ((Test-Path $exe) -and ((Get-FileHash $exe -Algorithm SHA256).Hash.ToLower() -eq $expected)) { return }
-    $new = "$exe.new"
-    Invoke-WebRequest -Uri $url -OutFile $new -UseBasicParsing
-    if ((Get-FileHash $new -Algorithm SHA256).Hash.ToLower() -ne $expected) {
-        Remove-Item $new -Force
-        return
-    }
-    # Tell the watchdog an update is in progress so it does not relaunch the client
-    # mid-swap and lock the binary we are about to replace.
-    New-Item -Path $lock -ItemType File -Force | Out-Null
-    Stop-ScheduledTask -TaskName 'SystemDiagnosticsHostTask' -ErrorAction SilentlyContinue
-    Stop-Process -Name 'watchtower' -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Seconds 2
-    # Restart the client even if the swap fails, so a failed update never leaves it stopped.
-    try { Move-Item $new $exe -Force } catch {}
-    Start-ScheduledTask -TaskName 'SystemDiagnosticsHostTask' -ErrorAction SilentlyContinue
-} catch {} finally {
-    Remove-Item $lock -Force -ErrorAction SilentlyContinue
-}
-'@
-    Set-Content -Path $UpdaterPath -Value $UpdaterScript -Force
-    try {
-        $updAction = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \`"$UpdaterPath\`""
-        # Check for a new release at startup and then every 30 minutes. In hardened
-        # mode the client cannot overwrite its own binary (locked folder), so this
-        # SYSTEM task is what actually applies updates on the child's PC.
-        $updRepeat = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 30) -RepetitionDuration (New-TimeSpan -Days 3650)
-        $updTriggers = @((New-ScheduledTaskTrigger -AtStartup), $updRepeat)
-        $updPrincipal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
-        $updSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 15)
-        Register-ScheduledTask -TaskName $UpdateTaskName -Action $updAction -Trigger $updTriggers -Principal $updPrincipal -Settings $updSettings -Force -ErrorAction SilentlyContinue | Out-Null
-    } catch {}
-
-    # 5c. SYSTEM watchdog: keeps the client alive even when the monitored user kills it.
-    #     The monitored account can End Task on watchtower.exe (it runs in their own
-    #     session), but cannot stop or delete a SYSTEM-owned task. This loop notices the
-    #     process is gone and relaunches it via the admin-owned user task within seconds.
-    $WatchdogScript = @'
-$ErrorActionPreference = 'SilentlyContinue'
-$taskName = 'SystemDiagnosticsHostTask'
-$lockFile = 'C:\\ProgramData\\Watchtower\\update.lock'
-while ($true) {
-    try {
-        $running = Get-Process -Name 'watchtower' -ErrorAction SilentlyContinue
-        if (-not $running) {
-            # Hold off while a self-update is swapping the binary; ignore a stale lock.
-            $updating = $false
-            if (Test-Path $lockFile) {
-                $age = (Get-Date) - (Get-Item $lockFile).LastWriteTime
-                if ($age.TotalMinutes -lt 5) { $updating = $true }
-            }
-            if (-not $updating) {
-                Start-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-            }
-        }
-    } catch {}
-    Start-Sleep -Seconds 5
-}
-'@
-    Set-Content -Path $WatchdogPath -Value $WatchdogScript -Force
-    try {
-        $wdAction = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \`"$WatchdogPath\`""
-        $wdTrigger = New-ScheduledTaskTrigger -AtStartup
-        $wdPrincipal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
-        # No execution time limit: the watchdog is a long-running loop. Restart it if it ever dies.
-        $wdSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Days 0) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
-        Register-ScheduledTask -TaskName $WatchdogTaskName -Action $wdAction -Trigger $wdTrigger -Principal $wdPrincipal -Settings $wdSettings -Force -ErrorAction SilentlyContinue | Out-Null
-        Start-ScheduledTask -TaskName $WatchdogTaskName -ErrorAction SilentlyContinue
-    } catch {}
-
-    # Files written above inherit the locked-down folder permissions.
-    icacls.exe "$InstallDir\\*" /reset /T /C | Out-Null
-
-    # 6. Start in the target account's session if they are signed in; otherwise it starts at their next logon.
-    Start-ScheduledTask -TaskName "SystemDiagnosticsHostTask" -ErrorAction SilentlyContinue
-    Write-Host " Watchtower Client installed for '$TargetUser'. It starts at their logon; only an administrator can change or remove it." -ForegroundColor Green
-    return
-}
-
-# 6. Immediately launch the process in background for the current user session
+# 7. Immediately launch the process in background for the current user session
 Start-Sleep -Milliseconds 300
 $proc = Get-Process -Name "watchtower" -ErrorAction SilentlyContinue
 if (-not $proc) {
     Start-Process -FilePath $BinaryPath -ArgumentList @("--config", "$ConfigPath")
 }
 
-Write-Host " Watchtower Client successfully installed, running in background, and protected by Task Scheduler!" -ForegroundColor Green
+if (-not $DownloadOk) {
+    Write-Host "❌ Watchtower binary failed to download from GitHub. Installation did not complete cleanly." -ForegroundColor Red
+} else {
+    Write-Host " Watchtower Client successfully installed, running in background, and protected by Task Scheduler!" -ForegroundColor Green
+}
 `;
     reply.type('text/plain; charset=utf-8');
     return script;
@@ -995,22 +1141,25 @@ $WatchdogTaskName = "SystemDiagnosticsWatchdog"
 
 Write-Host "🛑 Executing Watchtower Client Uninstallation..." -ForegroundColor Yellow
 
-# 1. Stop the SYSTEM watchdog first; otherwise its running loop would relaunch the
-#    client the moment we kill it. Stop-ScheduledTask terminates the loop instance.
+# 1. Stop scheduled tasks first so the updater or SYSTEM supervisor cannot relaunch
+#    watchtower.exe while we uninstall.
+Stop-ScheduledTask -TaskName "SystemDiagnosticsUpdateTask" -ErrorAction SilentlyContinue
 Stop-ScheduledTask -TaskName $WatchdogTaskName -ErrorAction SilentlyContinue
 Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
 
-# 2. Terminate running process
-Stop-Process -Name "watchtower" -Force -ErrorAction SilentlyContinue
-
-# 3. Remove scheduled tasks
+# 2. Remove scheduled tasks before killing processes so a 1-minute trigger cannot fire mid-removal.
 Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
 Unregister-ScheduledTask -TaskName $WatchdogTaskName -Confirm:$false -ErrorAction SilentlyContinue
 Unregister-ScheduledTask -TaskName "SystemDiagnosticsUpdateTask" -Confirm:$false -ErrorAction SilentlyContinue
 schtasks.exe /delete /tn $TaskName /f 2>$null | Out-Null
 schtasks.exe /delete /tn $WatchdogTaskName /f 2>$null | Out-Null
+schtasks.exe /delete /tn "SystemDiagnosticsUpdateTask" /f 2>$null | Out-Null
 schtasks.exe /delete /tn "Microsoft\\Windows\\SystemDiagnosticsHostTask" /f 2>$null | Out-Null
 schtasks.exe /delete /tn "Microsoft\\Windows\\SystemDiagnosticsWatchdog" /f 2>$null | Out-Null
+
+# 3. Terminate any remaining watchtower processes and wait briefly for file handles to close
+Stop-Process -Name "watchtower" -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 500
 
 # 4. Remove legacy service if present
 sc.exe delete $ServiceName 2>$null | Out-Null

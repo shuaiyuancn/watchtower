@@ -25,14 +25,15 @@ use windows::{
             NOTIFYICONDATAW,
         },
         UI::WindowsAndMessaging::{
-            AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-            DestroyIcon, DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW,
-            GetSystemMetrics, KillTimer, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
-            RegisterWindowMessageW, SetForegroundWindow, SetTimer, TrackPopupMenu,
-            TranslateMessage, CW_USEDEFAULT, HICON, ICONINFO, IDI_APPLICATION, IDI_SHIELD,
-            MF_DISABLED, MF_GRAYED, MF_STRING, MSG, SM_CXSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-            TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONUP, WM_NULL,
-            WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+            AppendMenuW, ChangeWindowMessageFilterEx, CreateIconIndirect, CreatePopupMenu,
+            CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DispatchMessageW,
+            GetCursorPos, GetMessageW, GetSystemMetrics, KillTimer, LoadIconW, PostMessageW,
+            PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
+            SetTimer, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, HICON, ICONINFO,
+            IDI_APPLICATION, IDI_SHIELD, MF_DISABLED, MF_GRAYED, MF_STRING, MSG, MSGFLT_ALLOW,
+            SM_CXSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE,
+            WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WM_USER,
+            WNDCLASSW, WS_OVERLAPPEDWINDOW,
         },
     },
 };
@@ -517,7 +518,16 @@ fn run_windows_tray(device_id: String) {
             }
         };
 
-        TASKBAR_CREATED_MSG.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
+        let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
+        TASKBAR_CREATED_MSG.store(taskbar_created, Ordering::Relaxed);
+
+        // Explorer runs at medium integrity while a managed client runs as
+        // SYSTEM, so UIPI would drop messages from Explorer unless explicitly
+        // allowed. Permit only the tray callback and TaskbarCreated.
+        let _ = ChangeWindowMessageFilterEx(hwnd, WM_TRAY_CALLBACK, MSGFLT_ALLOW, None);
+        if taskbar_created != 0 {
+            let _ = ChangeWindowMessageFilterEx(hwnd, taskbar_created, MSGFLT_ALLOW, None);
+        }
 
         let nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,

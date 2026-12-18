@@ -187,11 +187,11 @@ irm "https://watchtower-production-3b1e.up.railway.app/api/install.ps1?user=<chi
 ```
 
 Add `&key=<DEVICE_ENROLLMENT_SECRET>` if device authentication is on. In this mode the installer:
-1. Installs to `C:\ProgramData\Watchtower` and restricts the folder: SYSTEM and Administrators have full control, the child account can only read and run it.
-2. Registers the logon task as an admin-owned task that runs in the child's session, and removes any earlier per-user install from the child's profile.
-3. Registers a SYSTEM task (`SystemDiagnosticsUpdateTask`, at startup and daily) that applies SHA-256-verified updates, because the client can't overwrite its own binary in the locked folder.
+1. Installs to `C:\ProgramData\Watchtower` and restricts the folder to SYSTEM and Administrators only.
+2. Registers a SYSTEM supervisor task (`SystemDiagnosticsWatchdog`, at startup and every minute) that runs the client as SYSTEM inside the child's signed-in session, and removes any earlier per-user install from the child's profile.
+3. Registers a SYSTEM task (`SystemDiagnosticsUpdateTask`, at startup and every 30 minutes) that applies SHA-256-verified updates.
 
-The child can still end the running process from Task Manager; the task restarts it within a minute and the disconnect shows up in Slack. Run the uninstaller from an elevated PowerShell to remove a hardened install.
+Because the client runs as SYSTEM, a Standard account gets access denied when trying to end it in Task Manager. Run the uninstaller from an elevated PowerShell to remove a hardened install.
 
 ### Uninstall (password-protected)
 
