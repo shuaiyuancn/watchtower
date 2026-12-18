@@ -271,9 +271,12 @@ try {
     $wsListener.Start()
 
     $ackJson = '{"type":"HEARTBEAT_ACK","decision":{"shouldKillApp":false,"shouldLogoffUser":true,"shouldWarn":false,"warningMessage":null,"reason":"SMOKE_TEST_LOCK","remainingAppSeconds":null,"remainingGlobalSeconds":null}}'
+    $wsErrDir = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:TEMP }
+    $wsErrLog = Join-Path $wsErrDir 'smoke-ws-errors.log'
+    Remove-Item $wsErrLog -Force -ErrorAction SilentlyContinue
     $wsRunspace = [PowerShell]::Create()
     [void]$wsRunspace.AddScript({
-        param($listener, $ackText)
+        param($listener, $ackText, $errLog)
         $ackBytes = [System.Text.Encoding]::UTF8.GetBytes($ackText)
         $ackSeg = New-Object 'System.ArraySegment[byte]' -ArgumentList (,$ackBytes)
         while ($listener.IsListening) {
@@ -288,7 +291,7 @@ try {
                 continue
             }
             try {
-                $wsCtx = $ctx.AcceptWebSocketAsync($null).GetAwaiter().GetResult()
+                $wsCtx = $ctx.AcceptWebSocketAsync([NullString]::Value).GetAwaiter().GetResult()
                 $ws = $wsCtx.WebSocket
                 $buf = New-Object byte[] 8192
                 $recvSeg = New-Object 'System.ArraySegment[byte]' -ArgumentList (,$buf)
@@ -302,10 +305,12 @@ try {
                     }
                 }
             } catch {
-                # Client disconnected or listener stopped.
+                # Client disconnected, listener stopped, or the handshake failed.
+                try { Add-Content -Path $errLog -Value $_.Exception.ToString() } catch {}
+                try { $ctx.Response.Abort() } catch {}
             }
         }
-    }).AddArgument($wsListener).AddArgument($ackJson)
+    }).AddArgument($wsListener).AddArgument($ackJson).AddArgument($wsErrLog)
     $wsAsync = $wsRunspace.BeginInvoke()
 
     $lockConfigJson = @{
@@ -346,6 +351,10 @@ try {
     }
 
     Write-Details
+    if (Test-Path $wsErrLog) {
+        Write-Host '--- lock WebSocket server errors ---'
+        Get-Content $wsErrLog | ForEach-Object { Write-Host "  $_" }
+    }
 
     if (-not $lockOutcome) {
         throw "Session $targetSessionId did not lock (LogonUI.exe) or disconnect (Disc) within 30 seconds of shouldLogoffUser=true."

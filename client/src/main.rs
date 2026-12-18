@@ -265,8 +265,10 @@ mod tests {
 
     #[test]
     fn resolve_log_path_places_log_next_to_config() {
-        let p = resolve_log_path(Some(r"C:\ProgramData\Watchtower\config.json"), "client.log");
-        assert_eq!(p, PathBuf::from(r"C:\ProgramData\Watchtower\client.log"));
+        let dir = env::temp_dir().join("watchtower-log-path-test");
+        let cfg = dir.join("config.json");
+        let p = resolve_log_path(cfg.to_str(), "client.log");
+        assert_eq!(p, dir.join("client.log"));
     }
 
     #[test]
