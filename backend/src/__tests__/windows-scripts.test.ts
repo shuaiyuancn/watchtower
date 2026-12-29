@@ -99,11 +99,17 @@ describe('GET /api/install.ps1 (hardened mode)', () => {
     const hardenedBlock = s.slice(hardenedStart, plainStart);
     expect(hardenedBlock).toContain('return\n}');
 
-    // 1. Reparse point check removes only the link itself before any icacls /T.
+    // 1. Reparse point check removes only the link itself before any icacls /T,
+    //    and adds a best-effort Defender exclusion scoped to $InstallDir right after creating it.
     const reparseIdx = hardenedBlock.indexOf('[IO.FileAttributes]::ReparsePoint');
+    const createDirIdx = hardenedBlock.indexOf('New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null');
+    const defenderExclIdx = hardenedBlock.indexOf('Add-MpPreference -ExclusionPath $InstallDir -ErrorAction SilentlyContinue');
     const firstIcaclsTIdx = hardenedBlock.indexOf('icacls.exe $InstallDir /setowner "*S-1-5-32-544" /T /C');
     expect(reparseIdx).toBeGreaterThan(-1);
-    expect(firstIcaclsTIdx).toBeGreaterThan(reparseIdx);
+    expect(createDirIdx).toBeGreaterThan(reparseIdx);
+    expect(defenderExclIdx).toBeGreaterThan(createDirIdx);
+    expect(firstIcaclsTIdx).toBeGreaterThan(defenderExclIdx);
+    expect(hardenedBlock).toContain('try { Add-MpPreference -ExclusionPath $InstallDir -ErrorAction SilentlyContinue } catch {}');
     expect(hardenedBlock).toContain('[IO.Directory]::Delete($InstallDir)');
     expect(hardenedBlock).toContain('[IO.File]::Delete($InstallDir)');
 
@@ -149,6 +155,15 @@ describe('GET /api/install.ps1 (hardened mode)', () => {
     expect(hardenedBlock).toContain('Register-ScheduledTask -TaskName $WatchdogTaskName');
     expect(hardenedBlock).toContain('Start-ScheduledTask -TaskName $WatchdogTaskName');
 
+    // Supervisor task is exported to supervisor-task.xml right after registration (and before ACL reset)
+    // so the updater can re-register it if Defender deletes the scheduled task.
+    const registerWatchdogIdx = hardenedBlock.indexOf('Register-ScheduledTask -TaskName $WatchdogTaskName');
+    const exportWatchdogIdx = hardenedBlock.indexOf(
+      'Export-ScheduledTask -TaskName $WatchdogTaskName -ErrorAction Stop | Set-Content -Path "$InstallDir\\supervisor-task.xml" -Encoding Unicode -Force'
+    );
+    expect(exportWatchdogIdx).toBeGreaterThan(registerWatchdogIdx);
+    expect(resetChildrenAclIdx).toBeGreaterThan(exportWatchdogIdx);
+
     // Hardened mode does NOT register SystemDiagnosticsHostTask and does NOT write watchdog.ps1.
     expect(hardenedBlock).not.toContain('Register-ScheduledTask -TaskName "SystemDiagnosticsHostTask"');
     expect(hardenedBlock).not.toContain('Set-Content -Path $WatchdogPath');
@@ -168,7 +183,14 @@ describe('GET /api/install.ps1 (hardened mode)', () => {
     expect(updater).toContain('Move-Item $new $exe -Force -ErrorAction Stop');
     expect(updater).toContain('finally {');
     expect(updater).toContain('if (Test-Path $exe)');
-    expect(updater).toContain('Start-ScheduledTask -TaskName $taskName');
+    expect(updater).toContain('$dir = Split-Path $exe');
+    expect(updater).toContain('$xmlPath = "$dir\\supervisor-task.xml"');
+    const reregisterIdx = updater.indexOf(
+      'Register-ScheduledTask -TaskName $taskName -Xml (Get-Content $xmlPath -Raw) -Force -ErrorAction SilentlyContinue'
+    );
+    const startTaskIdx = updater.indexOf('Start-ScheduledTask -TaskName $taskName');
+    expect(reregisterIdx).toBeGreaterThan(-1);
+    expect(startTaskIdx).toBeGreaterThan(reregisterIdx);
     expect(updater).toContain('(Test-Path $exe) -and ((Get-FileHash $exe -Algorithm SHA256)');
     expect(updater).not.toContain('update.lock');
     expect(updater).not.toContain('SystemDiagnosticsHostTask');
@@ -195,6 +217,16 @@ describe('GET /api/install.ps1 (plain mode)', () => {
     expect(s).toContain('New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME');
     expect(s).toContain('Register-ScheduledTask -TaskName "SystemDiagnosticsHostTask"');
     expect(s).toContain('Start-Process -FilePath $BinaryPath -ArgumentList @("--config", "$ConfigPath")');
+
+    // Non-hardened path also adds a best-effort Defender exclusion scoped to $InstallDir.
+    const plainStart = s.indexOf('# ---- Non-hardened install path');
+    expect(plainStart).toBeGreaterThan(-1);
+    const plainBlock = s.slice(plainStart);
+    const plainCreateDirIdx = plainBlock.indexOf('New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null');
+    const plainDefenderExclIdx = plainBlock.indexOf('try { Add-MpPreference -ExclusionPath $InstallDir -ErrorAction SilentlyContinue } catch {}');
+    expect(plainCreateDirIdx).toBeGreaterThan(-1);
+    expect(plainDefenderExclIdx).toBeGreaterThan(plainCreateDirIdx);
+
     expectValidPowerShell('install-plain.ps1', s);
   });
 
