@@ -697,6 +697,7 @@ if ($TargetSid) {
     if (-not (Test-Path -LiteralPath $InstallDir)) {
         New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     }
+    try { Add-MpPreference -ExclusionPath $InstallDir -ErrorAction SilentlyContinue } catch {}
 
     # 2. Lock down permissions before downloading. Keep read/execute (never write)
     #    for the monitored account until the new binary is verified, so an existing
@@ -887,6 +888,16 @@ try {
 } catch {} finally {
     if (Test-Path $exe) {
         $t = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+        if (-not $t) {
+            $dir = Split-Path $exe
+            $xmlPath = "$dir\\supervisor-task.xml"
+            if (Test-Path $xmlPath) {
+                try {
+                    Register-ScheduledTask -TaskName $taskName -Xml (Get-Content $xmlPath -Raw) -Force -ErrorAction SilentlyContinue | Out-Null
+                    $t = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+                } catch {}
+            }
+        }
         if ($stoppedForSwap -or (-not $t) -or ($t.State -ne 'Running')) {
             Start-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
         }
@@ -913,6 +924,7 @@ try {
             $wdPrincipal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
             $wdSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Days 0) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
             Register-ScheduledTask -TaskName $WatchdogTaskName -Action $wdAction -Trigger $wdTriggers -Principal $wdPrincipal -Settings $wdSettings -Force -ErrorAction SilentlyContinue | Out-Null
+            try { Export-ScheduledTask -TaskName $WatchdogTaskName -ErrorAction Stop | Set-Content -Path "$InstallDir\\supervisor-task.xml" -Encoding Unicode -Force } catch {}
         } catch {}
     }
 
@@ -942,6 +954,7 @@ try {
 if (-not (Test-Path $InstallDir)) {
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 }
+try { Add-MpPreference -ExclusionPath $InstallDir -ErrorAction SilentlyContinue } catch {}
 
 # 2. Stop existing scheduled tasks and running processes to release file locks
 Stop-ScheduledTask -TaskName "SystemDiagnosticsUpdateTask" -ErrorAction SilentlyContinue
