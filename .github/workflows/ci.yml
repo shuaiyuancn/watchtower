@@ -59,8 +59,48 @@ jobs:
         shell: powershell
         run: ./client/tests/supervisor-smoke.ps1 -ExePath ./client/target/debug/watchtower-client.exe
 
+  # Decides whether client-macos has anything to check. macOS runners are the
+  # scarcest ones, and a pull request that cannot affect the client should not
+  # wait on one or fail because none was assigned.
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    outputs:
+      client: ${{ steps.filter.outputs.client }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # The pull request merge commit and its parents: HEAD^1 is the base.
+          fetch-depth: 2
+
+      - name: Look for changes that can affect the client
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          # Everything the macOS build reads is under client/. This workflow
+          # counts too, so a change to the job itself is always exercised.
+          # Anything that is not a pull request (a manual run) checks everything,
+          # and so does a diff that cannot be computed.
+          client=true
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if files=$(git diff --name-only HEAD^1 HEAD); then
+              printf '%s\n' "$files"
+              if ! printf '%s\n' "$files" | grep -qE '^(client/|\.github/workflows/ci\.yml$)'; then
+                client=false
+              fi
+            fi
+          fi
+          echo "client=$client"
+          echo "client=$client" >> "$GITHUB_OUTPUT"
+
   client-macos:
     name: client-macos
+    needs: changes
+    # Skipped, without asking for a macOS runner, when nothing it checks changed.
+    # GitHub reports a skipped job as passing, so it cannot hold up a merge.
+    if: needs.changes.outputs.client == 'true'
     # macos-latest is an Apple Silicon image; the step below fails if it is not arm64.
     runs-on: macos-latest
     steps:
