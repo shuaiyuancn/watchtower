@@ -8,7 +8,7 @@ Claude is the only coder on this repo and owns the work from change to productio
 2. Implement the change and run the tests listed under Commands.
 3. Review your own diff before you merge. Look for correctness bugs, security problems in generated PowerShell and bash, and anything that could leave a client stopped. Fix what you find and push.
 4. Open a pull request that is ready for review, with a body that says what was tested and what was not.
-5. Wait for all three CI jobs (`backend`, `client` and `client-macos`) to pass.
+5. Wait for all three CI jobs (`backend`, `client` and `client-macos`) to pass. `client-macos` is skipped when a pull request changes nothing under `client/` and not `.github/workflows/ci.yml`; a skipped `client-macos` counts as passed.
 6. Squash-merge with `gh pr merge <n> --squash --delete-branch`.
 7. Confirm the deploy is live, then report what you verified and what is still untested.
 
